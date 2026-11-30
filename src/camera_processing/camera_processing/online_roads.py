@@ -87,6 +87,9 @@ class RoadView:
         return float(samples[max(0, stops[0]-1)]) if stops.size else limit
 
     def footprint_clear(self, point, yaw, *, known):
+        return self.footprint_blocker(point, yaw, known=known) is None
+
+    def footprint_blocker(self, point, yaw, *, known):
         # SDF wheel envelope: 0.34 x 0.275 m half-extents. Pad for cell
         # quantization, sampling between poses and small tracking errors.
         pad = self.resolution*.71 + .045
@@ -102,9 +105,48 @@ class RoadView:
         rr, cc = np.nonzero(body)
         rr, cc = rows[rr], cols[cc]
         if rr.min()<0 or cc.min()<0 or rr.max()>=self.grid.shape[0] or cc.max()>=self.grid.shape[1]:
-            return False
+            k = np.flatnonzero((rr<0)|(cc<0)|(rr>=self.grid.shape[0])|(cc>=self.grid.shape[1]))[0]
+            return '车身轮廓超出全局地图', (rr[k],cc[k])
         cells = self.grid[rr, cc]
-        return bool(np.all(cells == 0 if known else cells < 50))
+        bad = np.flatnonzero(cells != 0 if known else cells >= 50)
+        if bad.size:
+            k = bad[0]
+            return ('全局未知格' if cells[k]<0 else '全局占据格'), (rr[k],cc[k])
+        return None
+
+    def row_views(self, here, heading, gate, lane):
+        """Rank reachable camera poses by sight of the two shoulders and arrival turn."""
+        shoulders = [offset(gate,lane,depth,side) for depth in (1.,2.) for side in (-.65,.65)]
+        poses = [here,gate]+[offset(gate,lane,x,y) for x in (-.45,.45,.9) for y in (-.55,0.,.55)]
+        ranked = []
+        for station in poses:
+            path = self.path_to(here,station)
+            if not path:
+                continue
+            entry = heading
+            if len(path)>1:
+                start,end = self.xy(path[max(0,len(path)-4)]),self.xy(path[-1])
+                entry = math.atan2(end[1]-start[1],end[0]-start[0])
+            center = offset(gate,lane,1.5)
+            face = math.atan2(center[1]-station[1],center[0]-station[0])
+            turn = math.atan2(math.sin(face-entry),math.cos(face-entry))
+            if not all(self.footprint_clear(station,entry+a,known=True)
+                       for a in np.linspace(0.,turn,2+int(abs(turn)/.12))):
+                continue
+            visible = 0.
+            for target in shoulders:
+                dx,dy = target[0]-station[0],target[1]-station[1]
+                distance = math.hypot(dx,dy)
+                if not .25 < distance < 4.8 or dx*math.cos(face)+dy*math.sin(face)<.866*distance:
+                    continue
+                rays = [self.cell((station[0]+f*dx,station[1]+f*dy))
+                        for f in np.linspace(0.,1.,max(3,math.ceil(distance/self.resolution)),endpoint=False)]
+                if all(inside(self.grid,p) and self.grid[p]<50 for p in rays):
+                    visible += sum(self.grid[p]==0 for p in rays)/len(rays)
+            if visible:
+                score = visible-.28*len(path)*self.resolution-.25*abs(turn)
+                ranked.append((score,station,face))
+        return sorted(ranked, key=lambda item:item[0],reverse=True)
 
     def straight_clear(self, point, yaw, distance):
         samples = max(1, math.ceil(abs(distance)/self.resolution))
@@ -232,10 +274,12 @@ class RoadView:
                 goal = self.cell(offset(point, yaw, forward, side))
                 if goal not in tried:
                     path = astar(walk, self.cell(point), goal)
-                    if path:
+                    if path and any(all(self.footprint_clear(self.xy(goal),yaw+sign*a,known=True)
+                                        for a in np.linspace(0.,math.pi/2,9)) for sign in (1,-1)):
                         paths.append(path)
             if paths:
-                return min(paths, key=len)
+                return min(paths, key=lambda p: len(p)*self.resolution
+                           - .6*min(1.1,self.clearance_map[p[-1]]))
         return []
 
     def replan_after_turn(self, point, goal, failed):

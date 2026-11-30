@@ -5,10 +5,24 @@ from unittest.mock import Mock
 
 import numpy as np
 from camera_processing.online_navigator import OnlineNavigator
-from camera_processing.online_skills import RouteHistory, Unmet
+from camera_processing.online_skills import RouteHistory, SkipTask, Unmet
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_failed_row_skips_dependent_actions_then_seeks_left_door(self):
+        node = self.robot()
+        node.independent_goal = OnlineNavigator.independent_goal
+        def run(step, following):
+            if step.get('target')=='row':
+                raise SkipTask('遮挡，无法复核行口')
+            yield
+        node.run_skill.side_effect = run
+        route = [{'do':'seek','target':'row'}, {'do':'enter'}, {'do':'patrol'},
+                 {'do':'seek','target':'door','side':'left'}, {'do':'approach'}]
+        list(OnlineNavigator.execute(node,route))
+        self.assertEqual([c.args[0] for c in node.run_skill.call_args_list], [route[i] for i in (0,3,4)])
+        self.assertIn('遮挡',node.skipped[0])
+        self.assertIn('3.patrol',node.skipped[0])
     def test_brake_reposition_then_resume_same_program_after_fresh_maps(self):
         node = self.robot()
         node.pose = (0.,0.,0.)

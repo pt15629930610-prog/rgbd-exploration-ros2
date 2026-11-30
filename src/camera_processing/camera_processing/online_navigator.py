@@ -18,8 +18,8 @@ from .door_run_log import DoorRunLog, RUN_LOG_DIRECTORY
 from .frontier_explorer import FrontierExplorer, seconds
 from .frontier_planner import obstacle_distance
 from .online_language import interpret_online
-from .online_roads import JunctionTracker, RoadView
-from .online_skills import MotionSkills, RouteHistory, Unmet, crossed_threshold
+from .online_roads import JunctionTracker, RoadView, offset
+from .online_skills import MotionSkills, Reobserve, RouteHistory, SkipTask, Unmet, crossed_threshold
 from .online_vision import LiveVision
 
 
@@ -168,7 +168,16 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.note(f'收到指令 {text}', 'Interpreting with Qwen.')
 
     def execute(self, steps):
+        resume_at = 0
         for i, step in enumerate(steps):
+            if i < resume_at:
+                if step['do']=='speed':
+                    self.speed_limit = step['speed']
+                continue
+            self.next_independent = next((j for j in range(i+1,len(steps))
+                                          if self.independent_goal(steps[j])),len(steps))
+            self.has_followup = self.next_independent < len(steps)
+            self.failed_searches = set()
             self.search_heading = None
             self.search_station = None
             self.manual_gates.clear()
@@ -195,15 +204,41 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                       f'Online {i+1}/{len(steps)}: {step["do"]}')
             following = steps[i+1]['do'] if i+1 < len(steps) else None
             self.route_history.begin()
+            self.step_running = True
             try:
                 yield from self.run_skill(step, following)
+            except SkipTask as exc:
+                self.command()
+                self.clear_path()
+                self.vision_key = self.portal = self.feature = self.entered = self.loop_trace = None
+                self.last_confirmed_row = self.last_row = None
+                self.clearance_recovery = self.clearance_hold = None
+                resume_at = self.next_independent
+                reason = f'第 {i+1} 步 {step} 未完成：{exc}'
+                if resume_at > i+1:
+                    reason += '；连带跳过 '+', '.join(f'{j+1}.{steps[j]["do"]}' for j in range(i+1,resume_at))
+                self.skipped.append(reason)
+                self.note(reason)
+                yield
+                continue
             finally:
+                self.step_running = False
                 self.route_history.checkpoint()
             self.command()
             self.clear_path()
             self.vision_key = None
             self.note(f'完成第 {i+1} 步 {step["do"]}，实测位置 {self.here}')
             yield
+
+    @staticmethod
+    def independent_goal(step):
+        # These goals can be located from the entrance frame without the
+        # failed row, outgoing branch or accumulated lap count.
+        return step['do']=='home' or (
+            step['do']=='seek' and step.get('target')=='row' and step.get('order')!='other'
+            and (step.get('area') or step.get('region'))) or (
+            step['do']=='seek' and step.get('target') in ('door','exit','crop','object')
+            and step.get('side') in ('left','right','front','back') and not step.get('ordinal'))
 
     def operator_frame(self):
         pair = self.vision.pair
@@ -225,10 +260,17 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.help_started = self.now
         self.search_station = None
         self.manual_key = ''
-        self.note(f'等待人工接管：第 {self.step_index+1} 步，{reason}；位置 {self.pose}。Y 接管，N 取消',
+        self.help_reason = reason
+        self.note(f'等待人工接管：第 {self.step_index+1} 步，{reason}；位置 {self.pose}。Y 接管，S 跳过，N 取消',
                   'Waiting for operator.', jpeg=self.operator_frame())
 
     def await_operator(self, reason):
+        environmental = ('未确认','未核实','没有再观测到','未能确认','无法判断最后','无安全路线')
+        if getattr(self,'has_followup',False) and any(word in reason for word in environmental):
+            if reason in self.failed_searches or any(s in reason for s in (
+                    '直到通道尽头','没有再观测到可达','可达区域无新观察位','疑似行口作物未确认')):
+                raise SkipTask(reason)
+            self.failed_searches.add(reason)
         self.offer_control(reason)
         yield
 
@@ -238,16 +280,24 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.phase = 'manual'
             self.assisted = True
             self.manual_tracker = JunctionTracker()
+            self.last_manual_block = None
             self.last_manual_log = -math.inf
             self.manual_key = ''
-            self.note('已进入人工驾驶：方向键移动，空格停车，R 交还，F 确认已人工完成，N 取消')
+            self.note('已进入人工驾驶：方向键移动，空格停车，R 交还，S 跳过，F 确认已人工完成，N 取消')
+        elif self.phase in ('help','manual') and key == 's':
+            self.command()
+            if getattr(self,'step_running',False):
+                self.phase = 'skip'
+            else:
+                self.stop()
+                self.note('已停车：步骤尚未开始，无法跳过')
         elif self.phase in ('help', 'manual') and key == 'n':
             self.stop()
             self.note('已取消接管与任务')
         elif self.phase == 'manual':
             if key == 'f':
                 self.stop()
-                self.note('任务结果：操作员确认已人工完成')
+                self.note('任务结果：操作员确认已人工完成'+('；先前未完成：'+'、'.join(self.skipped) if self.skipped else ''))
             elif key == 'r':
                 self.command()
                 self.manual_key = ''
@@ -274,6 +324,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         now = time.monotonic()
         key = self.manual_key
         linear = angular = 0.
+        blocker = None
         if key and now-self.key_time <= .25:
             if key in ('up','down'):
                 speed = min(self.speed_limit, .1+.45*(now-self.key_start))
@@ -282,11 +333,32 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 if (self.local_translation_clear(hop) and self.view.straight_clear(self.here,self.pose[2],hop)
                         and not (sign > 0 and self.forward_blocked)):
                     linear = sign*speed
+                else:
+                    for d in np.linspace(0.,hop,max(1,math.ceil(abs(hop)/self.resolution))+1):
+                        point = self.here[0]+d*math.cos(self.pose[2]), self.here[1]+d*math.sin(self.pose[2])
+                        blocker = self.view.footprint_blocker(point,self.pose[2],known=True)
+                        if blocker:
+                            break
+                    blocker = blocker or self.local_blocker(hop)
             elif key in ('left','right'):
                 angle = .22 if key == 'left' else -.22
                 if self.slow_turn_clear(angle):
                     angular = angle
+                else:
+                    for a in np.linspace(0.,angle,1+math.ceil(abs(angle)/.09)):
+                        blocker = self.view.footprint_blocker(self.here,self.pose[2]+a,known=True)
+                        if blocker:
+                            break
+                    if not blocker:
+                        margin = self.view.clearance_map[self.cell()]
+                        blocker = ((f'全局最近障碍 {margin:.2f} m，要求 {self.slow_turn_clearance:.2f} m',
+                                    self.cell()) if margin < self.slow_turn_clearance else self.local_blocker())
         self.command(linear, angular)
+        if blocker and (key,blocker) != self.last_manual_block:
+            reason,cell = blocker
+            self.note(f'人工 {key} 已制动：{reason}'+(f'，栅格 {cell}' if cell else ''),
+                      jpeg=self.clearance_image(cell))
+        self.last_manual_block = (key,blocker) if blocker else None
         if self.search_heading is not None:
             gates = self.view.junctions(self.here,self.search_heading)
             for gate in self.manual_tracker.update(gates,self.stamps['global']):
@@ -297,6 +369,25 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.note(f'人工驾驶 {key}，实际指令 v={linear:.3f} w={angular:.3f}，位姿 {self.pose}')
             self.last_manual_log = now
         self.last_manual_motion = bool(linear or angular)
+
+    def local_blocker(self, hop=None):
+        hits = getattr(self,'local_hits',None)
+        if hits is not None:
+            x,y,res = hits
+            if hop is None:
+                mask = x*x+y*y < (self.slow_turn_clearance+.71*res)**2
+            else:
+                pad = .045+.71*res
+                mask = ((x>=min(0.,hop)-.34-pad) & (x<=max(0.,hop)+.34+pad)
+                        & (abs(y)<=.275+pad))
+                if hop>0 and self.forward_blocked:
+                    mask |= (x<.46) & (abs(y)<.30)
+            idx = np.flatnonzero(mask)
+            if idx.size:
+                k = idx[np.argmin(x[idx]**2+y[idx]**2)]
+                return (f'局部深度障碍（车体坐标 {x[k]:.2f}, {y[k]:.2f} m）',
+                        self.view.cell(offset(self.here,self.pose[2],x[k],y[k])))
+        return '局部深度净空保护',None
 
     def vision_tick(self):
         if not self.vision_key:
@@ -323,7 +414,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.note(f'帧 {evidence.stamp:.2f} 拍摄位姿 {evidence.pose} {evidence.detail}', jpeg=evidence.jpeg)
                 self.last_image_log = self.now
 
-    def clearance_image(self):
+    def clearance_image(self, blocked_cell=None):
         row, col = self.cell()
         radius = math.ceil(2./self.resolution)
         top, left = max(0, row-radius), max(0, col-radius)
@@ -342,6 +433,8 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         center = pixel((row,col))
         cv2.circle(image, center, round(.42*scale/self.resolution), (0,0,235), 2)
         cv2.circle(image, center, 3, (255,0,0), -1)
+        if blocked_cell is not None:
+            cv2.drawMarker(image,pixel(blocked_cell),(0,140,255),cv2.MARKER_TILTED_CROSS,13,2)
         ok, encoded = cv2.imencode('.jpg', cv2.flip(image, 0))
         return encoded.tobytes() if ok else None
 
@@ -393,6 +486,10 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         if self.phase == 'help':
             self.command()
             return
+        if self.phase == 'skip':
+            self.phase = 'active'
+            self.program.throw(SkipTask(self.help_reason+'（操作员跳过）'))
+            return
         if self.phase == 'reading':
             self.command()
             if not self.pending.done():
@@ -409,6 +506,9 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.step_index, self.started = 0, self.now
             self.deadline = self.now+720.
             self.phase = 'active'
+            if getattr(self,'row_reobserve',False) is True:
+                self.program.throw(Reobserve())
+                return
         if self.pose is None or any(not -.10 <= self.now-t <= 1.2 for t in self.stamps.values()):
             self.command()
             self.clear_path()
@@ -452,7 +552,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.note(('人工协助后完成：' if self.assisted else '')+'所有已解析步骤均已完成，小车停车', 'Instruction complete.')
         except Unmet as exc:
             self.stop()
-            self.note(f'第 {self.step_index+1} 步停止：{exc}',
+            self.note(f'第 {self.step_index+1} 步停止：{exc}'+('；先前未完成：'+'、'.join(self.skipped) if self.skipped else ''),
                       'Stopped: current step unverified.')
 
 

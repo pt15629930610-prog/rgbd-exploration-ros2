@@ -33,11 +33,11 @@ def drive_keyboard(send, active, running):
                     key = keys.get(pending[2:3]) if pending[1:2] in (b'[',b'O') else None
                     pending = pending[3:]
                 else:
-                    key = {b' ':'stop', b'r':'r', b'f':'f', b'n':'n'}.get(pending[:1].lower())
+                    key = {b' ':'stop', b'r':'r', b'f':'f', b'n':'n', b's':'s'}.get(pending[:1].lower())
                     pending = pending[1:]
                 if key:
                     send(key)
-                    if key in ('r','f','n'):
+                    if key in ('r','f','n','s'):
                         return
     except BaseException:
         send('stop')
@@ -108,8 +108,8 @@ def main():
                 send('y')
                 if active.wait(2.):
                     drive_keyboard(send, active, rclpy.ok)
-            elif text.lower() == 'n':
-                send('n')
+            elif text.lower() in ('n','s'):
+                send(text.lower())
             elif text:
                 pub.publish(String(data=text))
     except (KeyboardInterrupt, EOFError, ExternalShutdownException):

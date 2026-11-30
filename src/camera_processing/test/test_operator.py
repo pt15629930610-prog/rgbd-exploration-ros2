@@ -10,10 +10,34 @@ from unittest.mock import Mock, patch
 
 from std_msgs.msg import String
 from camera_processing.online_navigator import OnlineNavigator
+from camera_processing.online_skills import MotionSkills, Reobserve
 from camera_processing.route_console import drive_keyboard
 
 
 class OperatorTests(unittest.TestCase):
+    def test_return_from_manual_observes_before_motion_and_preserves_row_count(self):
+        n = Mock(spec=OnlineNavigator)
+        n.now, n.responses, n.search_heading = 10., 0, .5
+        def search(step, seen, row_exit, branch, memory):
+            if not memory.get('fresh'):
+                memory['counted'].append((2.,3.))
+                yield
+            else:
+                self.assertEqual(memory['counted'], [(2.,3.)])
+                self.assertEqual(n.responses,3)
+        n._seek_junction.side_effect = search
+        task = MotionSkills.seek_junction(n,{'target':'row','label':'草莓'})
+        next(task)
+        task.throw(Reobserve())
+        n.vision_start.assert_called_once_with('crop','草莓')
+        for i in (1,2):
+            n.responses=i
+            next(task)
+        self.assertTrue(all(not call.args for call in n.command.call_args_list))
+        n.responses=3
+        with self.assertRaises(StopIteration):
+            next(task)
+
     def test_arrow_keys_on_linux_terminal(self):
         master, slave = pty.openpty()
         keys = []

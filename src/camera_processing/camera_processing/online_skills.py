@@ -70,6 +70,14 @@ class SearchExhausted(Unmet):
     """No more reachable candidates along this search course."""
 
 
+class Reobserve(Exception):
+    """Unwind the approach to an old viewpoint after a manual reposition."""
+
+
+class SkipTask(Exception):
+    """A verified environmental failure or explicit operator skip."""
+
+
 @dataclass
 class Feature:
     kind: str
@@ -538,8 +546,9 @@ class MotionSkills:
             recent.append((e.stamp, along, lateral))
         return None
 
-    def confirm_row(self, gate, yaw, label):
-        yield from self.look(yaw)
+    def confirm_row(self, gate, yaw, label, face=None):
+        face = yaw if face is None else face
+        yield from self.look(face)
         self.vision_start('crop', label)
         def nearby(p):
             along, lateral = components(gate, p, yaw)
@@ -547,7 +556,7 @@ class MotionSkills:
 
         # Look at both shoulders; foliage beside the near edge can be outside the central frame.
         for angle in (0., .34, -.34):
-            yield from self.look(yaw+angle)
+            yield from self.look(face+angle)
             start, initial = self.now, self.responses
             while self.now-start < 15. and self.responses-initial < 4:
                 match = self.match(nearby)
@@ -561,13 +570,29 @@ class MotionSkills:
         return None
 
     def seek_junction(self, step, seen=None, row_exit=None, branch=None):
+        memory = dict(counted=[], ordered=[], origin=None)
         try:
-            yield from self._seek_junction(step, seen, row_exit, branch)
+            while True:
+                try:
+                    yield from self._seek_junction(step, seen, row_exit, branch, memory)
+                    return
+                except Reobserve:
+                    self.course = self.search_heading
+                    self.note('交还后保持车头不动，用当前 RGB-D 复核通道候选')
+                    self.vision_start('crop',step.get('label',''))
+                    start = self.now
+                    initial = self.responses
+                    while self.now-start<12. and self.responses-initial<3:
+                        self.command()
+                        yield
+                    self.vision_key = None
+                    memory['fresh'] = True
         finally:
             self.search_heading = None
             self.search_station = None
+            self.row_reobserve = False
 
-    def _seek_junction(self, step, seen, row_exit, branch):
+    def _seek_junction(self, step, seen, row_exit, branch, memory):
         target = step['target']
         order = step.get('order')
         rank_all = order in ('last', 'middle')
@@ -589,20 +614,29 @@ class MotionSkills:
         elif reference and reference.approach_yaw is not None and not (search_axis or side or region):
             yaw = reference.approach_yaw
         self.course = yaw
-        origin = branch.point if branch is not None else self.here
+        if memory['origin'] is None:
+            memory['origin'] = branch.point if branch is not None else self.here
+        origin = memory['origin']
         ordinal = step.get('ordinal', 1)
-        counted, excluded, visited = [], [], []
-        ordered_rows = []
+        counted, excluded, visited = memory['counted'], [], []
+        ordered_rows = memory['ordered']
         failed_bypasses = set()
         reversed_search = False
         detours, tried = [], []
         tracker = JunctionTracker()
         while True:
             self.search_heading = yaw
-            yield from self.aim(yaw)
-            forced = self.view.clearance(self.here, yaw) < .65
+            self.row_reobserve = target == 'row'
             at_exit = row_exit is not None and math.dist(self.here, row_exit) <= .45
-            candidates = yield from self.probe(yaw, tracker, force=forced or at_exit)
+            fresh = memory.pop('fresh',False)
+            if fresh:
+                candidates = list(self.view.junctions(self.here,yaw))
+                if memory.get('candidate'):
+                    candidates.append(memory['candidate'])
+            else:
+                yield from self.aim(yaw)
+                forced = self.view.clearance(self.here, yaw) < .65
+                candidates = yield from self.probe(yaw, tracker, force=forced or at_exit)
             hints = getattr(self, 'manual_gates', [])
             if hints:
                 candidates = sorted([*hints, *candidates], key=lambda j: components(origin, j.point, yaw)[0])
@@ -664,13 +698,41 @@ class MotionSkills:
                         continue
                     angle = directions[0]
                     if target == 'row':
-                        yield from self.travel(j.point)
+                        memory['candidate'] = j
+                        gate_path = self.view.path_to(self.here,j.point)
+                        choose_view = fresh or not gate_path or (
+                            len(gate_path)*self.resolution > 1.+1.5*math.dist(self.here,j.point))
+                        if not choose_view and not self.view.turning_room[gate_path[-1]]:
+                            entry = (bearing(self.view.xy(gate_path[-min(4,len(gate_path))]),
+                                             self.view.xy(gate_path[-1])) if len(gate_path)>1 else self.pose[2])
+                            turn = wrap(angle-entry)
+                            choose_view = not all(self.view.footprint_clear(j.point,entry+turn*k/12,known=True)
+                                                  for k in range(13))
+                        if not choose_view:
+                            yield from self.travel(j.point)
                         verified_lane = False
                         for angle in directions:
-                            yield from self.look(angle)
+                            if fresh:
+                                match = self.row_bank_match(j.point,angle) if not step.get('label') else self.match(
+                                    lambda p: .05 < components(j.point,p,angle)[0] < 4.8 and
+                                    .35 < abs(components(j.point,p,angle)[1]) < 2.1)
+                                side_name = 'left' if wrap(angle-yaw)>0 else 'right'
+                                if match and side_name in j.crop_sides:
+                                    crop = match.point
+                                    break
+                            if choose_view:
+                                options = self.view.row_views(self.here,self.pose[2],j.point,angle)
+                                if not options:
+                                    continue
+                                _,station,face = options[0]
+                                self.note(f'选定观察位 {station}，行口 {j.point}，朝向 {math.degrees(face):.0f}°')
+                                yield from self.travel(station)
+                            else:
+                                face = angle
+                            yield from self.look(face)
                             side_name = 'left' if wrap(angle-yaw) > 0 else 'right'
                             refreshed = self.view.junctions(self.here, yaw)
-                            if not any(math.dist(k.point, j.point) < .85 and side_name in k.crop_sides
+                            if not (choose_view and side_name in j.crop_sides) and not any(math.dist(k.point, j.point) < .85 and side_name in k.crop_sides
                                        for k in refreshed):
                                 # A terminal side lane can lose its junction signature once
                                 # the camera faces into it. Recheck the measured branch itself;
@@ -678,17 +740,16 @@ class MotionSkills:
                                 if not (rank_all and self.view.clearance(j.point, angle, 2.) >= 1.8):
                                     continue
                             verified_lane = True
-                            crop = yield from self.confirm_row(j.point, angle, step.get('label', ''))
+                            crop = yield from self.confirm_row(j.point, angle, step.get('label', ''),face)
                             if not crop:
-                                # Move only on an observed, traversable path and restore
-                                # the gate pose before testing another branch or counting.
-                                vantage = offset(j.point, angle, .65)
-                                if (self.view.clearance(j.point, angle, 1.2) >= 1.05
-                                        and self.view.path_to(self.here, vantage)):
-                                    self.note('行口作物证据不足，进入已测通道换位复核')
-                                    yield from self.travel(vantage)
-                                    crop = yield from self.confirm_row(j.point, angle, step.get('label', ''))
+                                for _,station,face in self.view.row_views(self.here,self.pose[2],j.point,angle)[:3]:
+                                    if math.dist(station,self.here)<.25:
+                                        continue
+                                    self.note(f'选择观察位 {station}，观测行口 {j.point}，拍摄朝向 {math.degrees(face):.0f}°')
+                                    yield from self.travel(station)
+                                    crop = yield from self.confirm_row(j.point,angle,step.get('label',''),face)
                                     yield from self.travel(j.point)
+                                    break
                             if crop:
                                 break
                         if crop is None:
@@ -708,11 +769,14 @@ class MotionSkills:
                 if rank_all:
                     ordered_rows.append(found)
                 elif len(counted) == ordinal:
+                    self.row_reobserve = False
                     yield from self.travel(j.point)
                     self.feature = found
                     if target == 'row':
                         self.last_confirmed_row = found
                     return
+                if target == 'row' and math.dist(self.here,j.point) > .25:
+                    yield from self.travel(j.point)
             yield from self.aim(yaw)
             path = self.view.advance(self.here, yaw, .72)
             if (yield from self.drive_path(path)):
