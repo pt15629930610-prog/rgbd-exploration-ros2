@@ -33,7 +33,9 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.vision = LiveVision(self, self.server)
         self.feedback = self.create_publisher(String, '/greenhouse/feedback', 10)
-        self.create_subscription(String, '/greenhouse/manual', self.operator_key, 1)
+        self.create_subscription(String, '/greenhouse/manual', self.operator_key, 10)
+        self.speed_limit = .16
+        self.step_running = False
         self.manual_gates = []
         self.manual_key = ''
         self.assisted = False
@@ -275,8 +277,22 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         yield
 
     def operator_key(self, msg):
-        key = msg.data
-        if self.phase == 'help' and key == 'y':
+        key = msg.data.lower()
+        if key == 'y':
+            self.command()
+            self.manual_key = ''
+            if self.phase == 'manual':
+                self.note('已进入人工驾驶：方向键移动，R 交还')
+                return
+            self.manual_origin = self.phase
+            if self.phase != 'help':
+                self.help_started = self.get_clock().now().nanoseconds*1e-9
+                self.help_reason = '操作员主动接管'
+            if self.phase == 'idle':
+                self.search_heading = None
+            self.clear_path()
+            self.vision.reset()
+            self.search_station = None
             self.phase = 'manual'
             self.assisted = True
             self.manual_tracker = JunctionTracker()
@@ -296,8 +312,12 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.note('已取消接管与任务')
         elif self.phase == 'manual':
             if key == 'f':
+                standalone = self.manual_origin == 'idle'
                 self.stop()
-                self.note('任务结果：操作员确认已人工完成'+('；先前未完成：'+'、'.join(self.skipped) if self.skipped else ''))
+                if standalone:
+                    self.note('已停车：结束独立人工驾驶')
+                else:
+                    self.note('任务结果：操作员确认已人工完成'+('；先前未完成：'+'、'.join(self.skipped) if self.skipped else ''))
             elif key == 'r':
                 self.command()
                 self.manual_key = ''
@@ -305,7 +325,11 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.clearance_hold = self.clearance_recovery = None
                 self.recovery_sites.clear()
                 self.motion_revision += 1
-                self.deadline += self.now-self.help_started
+                if self.manual_origin in ('idle', 'reading', 'skip'):
+                    self.phase = self.manual_origin
+                    self.note('人工交还：'+{'idle':'小车停车，等待新指令','reading':'继续等待指令解析','skip':'继续跳过当前步骤'}[self.phase])
+                    return
+                self.deadline += max(0., self.get_clock().now().nanoseconds*1e-9-self.help_started)
                 self.resume_stamps = self.stamps.copy()
                 self.phase = 'refresh'
                 self.note(f'人工交还：位姿 {self.pose}，{len(self.manual_gates)} 处通道候选待复核',
@@ -506,9 +530,6 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.step_index, self.started = 0, self.now
             self.deadline = self.now+720.
             self.phase = 'active'
-            if getattr(self,'row_reobserve',False) is True:
-                self.program.throw(Reobserve())
-                return
         if self.pose is None or any(not -.10 <= self.now-t <= 1.2 for t in self.stamps.values()):
             self.command()
             self.clear_path()
@@ -517,12 +538,17 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         if self.phase == 'manual':
             self.manual_tick()
             return
+        reobserve = False
         if self.phase == 'refresh':
             self.command()
             if any(self.stamps[k] <= t for k,t in self.resume_stamps.items()):
                 return
             self.phase = 'active'
+            reobserve = getattr(self,'row_reobserve',False) is True
         try:
+            if reobserve:
+                self.program.throw(Reobserve())
+                return
             if self.now > self.deadline:
                 self.deadline = self.now + 720.
                 self.offer_control('本步骤长时间没有完成，请协助换位或取消')

@@ -1,10 +1,62 @@
 """Greenhouse route terminal, with a model-only preview mode."""
 
 import argparse
+import codecs
 import json
+import os
+import re
+import sys
 from threading import Event, Thread
 
 from .online_language import interpret_online
+
+
+def read_instruction():
+    """Read a UTF-8 command, reserving a single Y at the empty prompt for handoff."""
+    if not sys.stdin.isatty():
+        return re.sub(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|O[A-D])', '', input('指令 > ')).strip()
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    line = []
+    escape = ''
+    print('指令 > ', end='', flush=True)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        while True:
+            raw = os.read(fd, 1)
+            if not raw or raw == b'\x04':
+                raise EOFError
+            char = decoder.decode(raw)
+            if not char:
+                continue
+            if escape == 'escape':
+                escape = 'sequence' if char in '[O' else ''
+                if escape:
+                    continue
+            elif escape == 'sequence':
+                if '@' <= char <= '~':
+                    escape = ''
+                continue
+            if char == '\x1b':
+                escape = 'escape'
+            elif char in '\r\n' or (not line and char.lower() == 'y'):
+                print(char if char.lower() == 'y' else '', flush=True)
+                return ''.join(line).strip() if line else char.strip()
+            elif char in ('\b', '\x7f', '\x15'):
+                if line:
+                    if char == '\x15':
+                        line.clear()
+                    else:
+                        line.pop()
+                    print('\r\x1b[2K指令 > '+''.join(line), end='', flush=True)
+            elif char.isprintable():
+                line.append(char)
+                print(char, end='', flush=True)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
 def drive_keyboard(send, active, running):
@@ -18,7 +70,7 @@ def drive_keyboard(send, active, running):
     keys = {b'A':'up', b'B':'down', b'C':'right', b'D':'left'}
     pending = b''
     try:
-        tty.setcbreak(fd)
+        tty.setcbreak(fd, termios.TCSANOW)
         while running() and active.is_set():
             if not select.select([fd], [], [], .1)[0]:
                 continue
@@ -100,14 +152,16 @@ def main():
             rclpy.spin_once(node, timeout_sec=.2)
         thread = Thread(target=display, daemon=True)
         thread.start()
-        print('输入自然语言路线，途中输入“停车”可取消。', flush=True)
+        print('输入自然语言路线。在空指令行按 Y 随时接管，无需回车；输入“停车”取消任务。', flush=True)
         while rclpy.ok():
-            text = input('指令 > ').strip()
+            text = read_instruction()
             if text.lower() == 'y':
                 active.clear()
                 send('y')
                 if active.wait(2.):
                     drive_keyboard(send, active, rclpy.ok)
+                else:
+                    print('尚未收到接管确认，请检查导航节点并再按 Y。', flush=True)
             elif text.lower() in ('n','s'):
                 send(text.lower())
             elif text:

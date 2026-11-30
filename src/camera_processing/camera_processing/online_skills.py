@@ -433,10 +433,26 @@ class MotionSkills:
             return True
         return False
 
-    def travel(self, point, *, straight=False, explore=False, precise=False):
+    def bypass_obstacle(self, yaw, origin, tried, *, side_step=True):
+        # Try distinct positions before requesting a side look. The costmap and
+        # normal tracking interlocks remain active throughout each detour.
+        for _ in range(4):
+            path = self.view.aisle_bypass(self.here, yaw, origin, tried, side_step=side_step)
+            if not path:
+                break
+            tried.add(path[-1])
+            self.note(f'先避障：沿已知空闲通道绕至 {self.xy(path[-1])}，到位后再观测')
+            if (yield from self.drive_path(path)):
+                return True
+            self.command()
+            yield
+        return False
+
+    def travel(self, point, *, straight=False, explore=False, precise=False, bypass=False):
         """Replan to a measured point. Extend a straight segment as its corridor becomes visible."""
         retries = 0
         nodes = None
+        tried = set()
         # Stop within the final grid cell's quantization error plus tracking tolerance.
         arrival = .06 + self.resolution / math.sqrt(2) if precise else .20
         while math.dist(self.here, point) > arrival:
@@ -465,6 +481,9 @@ class MotionSkills:
             else:
                 retries += 1
                 if retries >= 3:
+                    if bypass and len(tried) < 12 and (yield from self.bypass_obstacle(yaw, self.here, tried)):
+                        retries = 0
+                        continue
                     history = getattr(self, 'route_history', None)
                     if history is not None and nodes is None:
                         history.checkpoint()
@@ -577,6 +596,7 @@ class MotionSkills:
                     yield from self._seek_junction(step, seen, row_exit, branch, memory)
                     return
                 except Reobserve:
+                    self.row_reobserve = False
                     self.course = self.search_heading
                     self.note('交还后保持车头不动，用当前 RGB-D 复核通道候选')
                     self.vision_start('crop',step.get('label',''))
@@ -629,6 +649,14 @@ class MotionSkills:
             self.row_reobserve = target == 'row'
             at_exit = row_exit is not None and math.dist(self.here, row_exit) <= .45
             fresh = memory.pop('fresh',False)
+            if (not fresh and not at_exit and not getattr(self, 'manual_gates', [])
+                    and self.view.clearance(self.here, yaw) < .65
+                    and self.view.obstacle_ahead(self.here, yaw)
+                    and not self.view.junctions(self.here, yaw)
+                    and not self.view.observed_dead_end(self.here, yaw)
+                    and (yield from self.bypass_obstacle(yaw, origin, failed_bypasses,
+                                                        side_step=not rank_all))):
+                continue
             if fresh:
                 candidates = list(self.view.junctions(self.here,yaw))
                 if memory.get('candidate'):
@@ -781,13 +809,9 @@ class MotionSkills:
             path = self.view.advance(self.here, yaw, .72)
             if (yield from self.drive_path(path)):
                 continue
-            if target == 'row':
-                bypass = self.view.aisle_bypass(self.here, yaw, origin, failed_bypasses)
-                if bypass:
-                    self.note('沿行口搜索方向受阻，从已知空闲侧绕行，再继续数行')
-                    if not (yield from self.drive_path(bypass)):
-                        failed_bypasses.add(bypass[-1])
-                    continue
+            if target == 'row' and (yield from self.bypass_obstacle(yaw, origin, failed_bypasses,
+                                                                    side_step=not rank_all)):
+                continue
             if rank_all:
                 yield from self.look(yaw)
                 if not self.view.observed_dead_end(self.here, yaw, banks=False):
@@ -1117,6 +1141,7 @@ class MotionSkills:
         tracker = JunctionTracker()
         turns = 0
         checked_at = None
+        tried = set()
         try:
             while not trace.closed():
                 if turns >= 3:
@@ -1127,6 +1152,11 @@ class MotionSkills:
                             break
                         raise Unmet('回到附近时，车迹未环绕作物一周')
                 limited = self.view.clearance(self.here, yaw) < .65
+                if (limited and self.view.obstacle_ahead(self.here, yaw)
+                        and not self.view.junctions(self.here, yaw)
+                        and not self.view.observed_dead_end(self.here, yaw)
+                        and (yield from self.bypass_obstacle(yaw, corner, tried))):
+                    continue
                 candidates = yield from self.probe(yaw, tracker, force=limited)
                 side = 'left' if hand == 1 else 'right'
                 j = next((j for j in candidates if side in j.branches
@@ -1147,6 +1177,9 @@ class MotionSkills:
                     yield from self.look(yaw)
                     continue
                 if not (yield from self.drive_path(self.view.advance(self.here, yaw, .72))):
+                    if not self.view.observed_dead_end(self.here, yaw) and (
+                            yield from self.bypass_obstacle(yaw, corner, tried)):
+                        continue
                     if patrol:
                         refreshed = yield from self.probe(yaw, tracker, force=True)
                         side_open = any(j.branches & {'left', 'right'} and
@@ -1168,6 +1201,8 @@ class MotionSkills:
             self.loop_trace = None
             self.note(f'{exc}，尝试沿已观测通路退回行口')
             yield from self.travel(trace.gate)
+            if getattr(self, 'has_followup', False):
+                raise SkipTask(f'{exc}，已回到行口') from exc
             raise Unmet(f'{exc}，已回到行口') from exc
         self.loop_trace = self.entered = None
         self.note('车迹已环绕观测到的植株一周，并回到同一行口')
@@ -1179,8 +1214,14 @@ class MotionSkills:
         trace = self.loop_trace
         tracker = JunctionTracker()
         yaw = row.heading
+        tried = set()
         while True:
             near_end = self.view.clearance(self.here, yaw) < .65
+            if (near_end and self.view.obstacle_ahead(self.here, yaw)
+                    and not self.view.junctions(self.here, yaw)
+                    and not self.view.observed_dead_end(self.here, yaw)
+                    and (yield from self.bypass_obstacle(yaw, row.point, tried))):
+                continue
             junctions = yield from self.probe(yaw, tracker, force=near_end)
             for j in junctions:
                 along, lateral = components(row.point, j.point, yaw)
@@ -1197,9 +1238,20 @@ class MotionSkills:
             if (yield from self.drive_path(self.view.advance(self.here, yaw, .72))):
                 continue
             if not near_end or not self.view.observed_dead_end(self.here, yaw):
-                raise Unmet('行内暂时不能前进，尚无足够观测确认行末封堵')
+                if (yield from self.bypass_obstacle(yaw, row.point, tried)):
+                    continue
+                reason = '行内受阻，已检查可达绕行点，仍未确认横道或行末'
+                if getattr(self, 'has_followup', False):
+                    raise SkipTask(reason)
+                yield from self.request_help(reason)
+                tried.clear()
+                continue
             if not step.get('if_blocked'):
-                raise Unmet('实测行末封堵，无法穿过该行')
+                reason = '实测行末封堵，无法穿过该行'
+                if getattr(self, 'has_followup', False):
+                    raise SkipTask(reason)
+                yield from self.request_help(reason)
+                continue
             self.entered = self.loop_trace = None
             self.note('确认行末封堵，沿入行车迹退回后执行条件分支')
             for point in reversed(trace.trail):
@@ -1503,7 +1555,7 @@ class MotionSkills:
             if op == 'photo' and not stored:
                 raise Unmet('记录画面时写入失败')
         elif op == 'home':
-            yield from self.travel(self.entrance[:2])
+            yield from self.travel(self.entrance[:2], bypass=True)
             yield from self.aim(self.entrance[2])
             self.course = self.entrance[2]
         elif op == 'wait':

@@ -11,10 +11,43 @@ from unittest.mock import Mock, patch
 from std_msgs.msg import String
 from camera_processing.online_navigator import OnlineNavigator
 from camera_processing.online_skills import MotionSkills, Reobserve
-from camera_processing.route_console import drive_keyboard
+from camera_processing.route_console import drive_keyboard, read_instruction
 
 
 class OperatorTests(unittest.TestCase):
+    def test_immediate_takeover_ignores_arrows_at_text_prompt(self):
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(os.dup(slave)) as terminal, patch('sys.stdin', terminal):
+                result = []
+                thread = threading.Thread(target=lambda: result.append(read_instruction()), daemon=True)
+                thread.start()
+                for _ in range(100):
+                    if not termios.tcgetattr(slave)[3] & termios.ICANON:
+                        break
+                    time.sleep(.01)
+                os.write(master, b'\x1b[D\x1b[CY')
+                thread.join(1.)
+                self.assertEqual(result, ['Y'])
+                self.assertTrue(termios.tcgetattr(slave)[3] & termios.ICANON)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_force_takeover_from_idle_reading_and_active(self):
+        for phase, expected in [('idle','idle'), ('reading','reading'), ('active','refresh')]:
+            with self.subTest(phase=phase):
+                n = Mock(spec=OnlineNavigator)
+                n.phase, n.pose, n.motion_revision = phase, None, 0
+                n.now, n.deadline = 12., 100.
+                n.get_clock.return_value.now.return_value.nanoseconds = 12_000_000_000
+                n.vision, n.recovery_sites, n.manual_gates, n.stamps = Mock(), [], [], {}
+                OnlineNavigator.operator_key(n, String(data='Y'))
+                n.command.assert_called_with()
+                self.assertEqual(n.phase,'manual')
+                OnlineNavigator.operator_key(n, String(data='r'))
+                self.assertEqual(n.phase,expected)
+
     def test_return_from_manual_observes_before_motion_and_preserves_row_count(self):
         n = Mock(spec=OnlineNavigator)
         n.now, n.responses, n.search_heading = 10., 0, .5

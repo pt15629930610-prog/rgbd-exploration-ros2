@@ -107,6 +107,33 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_tracked_detour_past_post_on_observed_ground(self):
+        from camera_processing.frontier_planner import traversable
+        robot = OnlineReplay()
+        robot.pose = (0., 0., 0.)
+        rows, cols = np.indices(robot.grid.shape)
+        x = ORIGIN[0]+(cols+.5)*RESOLUTION
+        y = ORIGIN[1]+(rows+.5)*RESOLUTION
+        robot.grid[:] = np.where((x-.9)**2 + y*y < .18**2, 100, 0)
+        robot.walk = traversable(robot.grid,RESOLUTION,robot.cell())
+        robot.view = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+        robot.speed_limit = .4
+        motion = robot.bypass_obstacle(0., robot.here, set())
+        for _ in range(500):
+            try:
+                next(motion)
+            except StopIteration as done:
+                self.assertTrue(done.value)
+                break
+            x,y,yaw = robot.pose
+            robot.pose = (x+.1*robot.linear*math.cos(yaw), y+.1*robot.linear*math.sin(yaw),
+                          wrap(yaw+.1*robot.angular))
+            robot.now += .1
+            self.assertTrue(robot.view.footprint_clear(robot.here, robot.pose[2], known=True))
+        else:
+            self.fail('绕过单柱未到达空闲目标')
+        self.assertGreater(robot.here[0], 1.2)
+
     def test_record_and_stop_on_the_same_sightline(self):
         for effect in ('record', 'stop'):
             with self.subTest(effect=effect):

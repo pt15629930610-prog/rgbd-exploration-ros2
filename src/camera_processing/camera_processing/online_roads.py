@@ -259,7 +259,12 @@ class RoadView:
     def path_to(self, point, goal):
         return astar(self.walk, self.cell(point), self.cell(goal))
 
-    def aisle_bypass(self, point, yaw, origin, tried):
+    def obstacle_ahead(self, point, yaw):
+        raw, _ = self._sample(point, yaw, np.arange(.2, 1.2, self.resolution)[:, None],
+                              np.array([-.22, 0., .22])[None, :])
+        return bool((raw >= 50).any())
+
+    def aisle_bypass(self, point, yaw, origin, tried, *, side_step=True):
         """Seek forward progress within the observed strip around the search aisle."""
         yy, xx = np.ogrid[:self.walk.shape[0], :self.walk.shape[1]]
         x = self.origin[0]+(xx+.5)*self.resolution-point[0]
@@ -269,13 +274,17 @@ class RoadView:
         lateral = -(x+point[0]-origin[0])*s+(y+point[1]-origin[1])*c
         walk = self.walk & (along >= -.6) & (along <= 1.7) & (abs(lateral) <= 1.45)
         paths = []
-        for forward in (1.35, .75):
+        # A lateral-only move is useful beside a post, but not along a solid
+        # end wall spanning the whole search strip.
+        cap, _ = self._sample(point, yaw, np.arange(.1, 1.35, self.resolution/2)[:, None],
+                              np.linspace(-1.15, 1.15, 13)[None, :])
+        forward_offsets = (1.35, .75, .15) if side_step and not (cap >= 50).any(axis=0).all() else (1.35, .75)
+        for forward in forward_offsets:
             for side in (0., -.6, .6, -1.15, 1.15):
                 goal = self.cell(offset(point, yaw, forward, side))
-                if goal not in tried:
+                if goal not in tried and math.hypot(forward, side) > .5:
                     path = astar(walk, self.cell(point), goal)
-                    if path and any(all(self.footprint_clear(self.xy(goal),yaw+sign*a,known=True)
-                                        for a in np.linspace(0.,math.pi/2,9)) for sign in (1,-1)):
+                    if path and self.footprint_clear(self.xy(goal), yaw, known=True):
                         paths.append(path)
             if paths:
                 return min(paths, key=lambda p: len(p)*self.resolution
