@@ -113,6 +113,12 @@ class LoopTrace:
 
 
 class MotionSkills:
+    def request_help(self, reason):
+        handler = getattr(self, 'await_operator', None)
+        if handler is None:
+            raise Unmet(reason)
+        yield from handler(reason)
+
     """Generators yield at each control tick so camera, map and stop callbacks keep running."""
 
     def direction(self, side):
@@ -297,7 +303,9 @@ class MotionSkills:
             if revision != getattr(self, 'motion_revision', 0):
                 revision, start = self.motion_revision, self.now
             if self.now-start > 22.:
-                raise Unmet('转向未达到要求的朝向')
+                yield from self.request_help('转向未达到要求的朝向')
+                start = self.now
+                continue
             error = wrap(yaw-self.pose[2])
             tight = self.tight_turn(error)
             if tight and self.slow_turn_clear(error):
@@ -310,7 +318,7 @@ class MotionSkills:
                 continue
             if tight:
                 if not (yield from self.retreat_for_turn()):
-                    raise Unmet(f'转向空间不足，已检查直线换位和分段车迹恢复，当前位姿 {self.pose}')
+                    yield from self.request_help(f'转向空间不足，已检查直线换位和分段车迹恢复，当前位姿 {self.pose}')
                 start = self.now
                 continue
             slow = False
@@ -454,7 +462,8 @@ class MotionSkills:
                         history.checkpoint()
                         nodes = iter(history.candidates(self.here))
                     if not (yield from self.recover_at_node(history, nodes or (), point)):
-                        raise Unmet('当前目标无安全路线，可用回退节点已检查')
+                        yield from self.request_help('当前目标无安全路线，可用回退节点已检查')
+                        nodes = None
                     retries = 0
 
     def probe(self, travel_yaw, tracker, *, force=False):
@@ -552,6 +561,13 @@ class MotionSkills:
         return None
 
     def seek_junction(self, step, seen=None, row_exit=None, branch=None):
+        try:
+            yield from self._seek_junction(step, seen, row_exit, branch)
+        finally:
+            self.search_heading = None
+            self.search_station = None
+
+    def _seek_junction(self, step, seen, row_exit, branch):
         target = step['target']
         order = step.get('order')
         rank_all = order in ('last', 'middle')
@@ -582,10 +598,15 @@ class MotionSkills:
         detours, tried = [], []
         tracker = JunctionTracker()
         while True:
+            self.search_heading = yaw
             yield from self.aim(yaw)
             forced = self.view.clearance(self.here, yaw) < .65
             at_exit = row_exit is not None and math.dist(self.here, row_exit) <= .45
             candidates = yield from self.probe(yaw, tracker, force=forced or at_exit)
+            hints = getattr(self, 'manual_gates', [])
+            if hints:
+                candidates = sorted([*hints, *candidates], key=lambda j: components(origin, j.point, yaw)[0])
+                hints.clear()
             for j in candidates:
                 current_exit = at_exit and math.dist(j.point, row_exit) <= .45
                 if not current_exit and components(origin, j.point, yaw)[0] < (.55 if seen is None else -.35):
@@ -677,7 +698,10 @@ class MotionSkills:
                                 excluded.append(j.point)
                                 self.note(f'此行口未核实指定作物 {step["label"]}，继续寻找')
                                 continue
-                            raise Unmet('发现疑似行口，但两帧 RGB-D 尚未核实通道旁的作物')
+                            yield from self.request_help('疑似行口作物未确认，请换一个观测角度')
+                            crop = yield from self.confirm_row(j.point, angle, '')
+                            if crop is None:
+                                continue
                 counted.append(j.point)
                 self.note(f'现场确认 {target} 第 {len(counted)} 处，位于 {j.point}')
                 found = Feature(target, j.point, angle, crop, approach_yaw=yaw)
@@ -703,8 +727,12 @@ class MotionSkills:
             if rank_all:
                 yield from self.look(yaw)
                 if not self.view.observed_dead_end(self.here, yaw, banks=False):
-                    raise Unmet('当前无法继续沿通道前进，尚未观测到尽头，无法判断最后或中间的行口')
+                    yield from self.request_help('当前无法继续沿通道前进，尚未观测到尽头，无法判断最后或中间的行口')
+                    continue
                 if not ordered_rows:
+                    if seen is None and hasattr(self, 'await_operator'):
+                        yield from self.request_help('直到通道尽头仍未确认符合条件的行口')
+                        continue
                     raise SearchExhausted('直到通道尽头仍未确认符合条件的行口')
                 # In an even set use the first of the two central entrances.
                 index = len(ordered_rows)-1 if order == 'last' else (len(ordered_rows)-1)//2
@@ -720,6 +748,9 @@ class MotionSkills:
                 reversed_search = True
                 continue
             if order:
+                if seen is None and hasattr(self, 'await_operator'):
+                    yield from self.request_help('这条通道上未能确认符合位置约束的作物行')
+                    continue
                 raise SearchExhausted('这条通道上未能确认符合位置约束的作物行')
             if search_axis and detours:
                 # Explore observed side aisles from the far end of the selected
@@ -743,7 +774,12 @@ class MotionSkills:
                     if not moved or math.dist(self.here, end) < .45:
                         visited.append(end)
                     continue
-            raise SearchExhausted(f'沿途已确认 {len(counted)}/{ordinal} 处 {target}，没有再观测到可达的指定路口')
+            reason = f'沿途已确认 {len(counted)}/{ordinal} 处 {target}，没有再观测到可达的指定路口'
+            if seen is not None or not hasattr(self, 'await_operator'):
+                raise SearchExhausted(reason)
+            yield from self.request_help(reason)
+            failed_bypasses.clear()
+            tracker = JunctionTracker()
 
     def patrol_rows(self, step):
         seen, finished, visited = [], [], []
@@ -944,11 +980,15 @@ class MotionSkills:
             yaw = direction if direction is not None else self.course
             if failed_looks >= 4:
                 if kind not in ('door', 'exit'):
-                    raise Unmet('可观测范围内尚未找到符合约束的目标')
+                    yield from self.request_help('可观测范围内尚未找到符合约束的目标')
+                    failed_looks = 0
+                    continue
                 surveyed.append(self.here)
                 alternative = self.view.survey_path(self.here, surveyed, direction)
                 if not alternative:
-                    raise Unmet(f'未核实目标门；当前可达地图已无新的边界或间隔足够的安全观察位，已检查 {len(surveyed)} 个位置记录')
+                    yield from self.request_help(f'未核实目标门，可达区域无新观察位，已检查 {len(surveyed)} 个位置记录')
+                    failed_looks = 0
+                    continue
                 station = self.xy(alternative[-1])
                 self.note(f'当前视角未确认门，沿已知通路换到观察位 {station}，允许折返')
                 moved = yield from self.drive_path(alternative, stop=lambda: verified() or pending_gate() or panel_hint())

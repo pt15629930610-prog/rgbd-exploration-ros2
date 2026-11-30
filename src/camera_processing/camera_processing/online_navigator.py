@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import math
+import time
 
 import cv2
 import numpy as np
@@ -17,7 +18,7 @@ from .door_run_log import DoorRunLog, RUN_LOG_DIRECTORY
 from .frontier_explorer import FrontierExplorer, seconds
 from .frontier_planner import obstacle_distance
 from .online_language import interpret_online
-from .online_roads import RoadView
+from .online_roads import JunctionTracker, RoadView
 from .online_skills import MotionSkills, RouteHistory, Unmet, crossed_threshold
 from .online_vision import LiveVision
 
@@ -32,6 +33,12 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.vision = LiveVision(self, self.server)
         self.feedback = self.create_publisher(String, '/greenhouse/feedback', 10)
+        self.create_subscription(String, '/greenhouse/manual', self.operator_key, 1)
+        self.manual_gates = []
+        self.manual_key = ''
+        self.assisted = False
+        self.search_heading = None
+        self.search_station = None
         self.create_subscription(String, '/greenhouse/instruction', self.instruction, 5)
         self.phase = 'idle'
         self.program = self.pending = self.entrance = None
@@ -131,6 +138,8 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             close_program()
         self.program = None
         self.phase = 'idle'
+        self.manual_key = ''
+        self.manual_gates.clear()
         self.vision.reset()
         self.vision_key = self.portal = None
         if not keep_row:
@@ -150,6 +159,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             # A new command starts at the current robot; cardinal language still refers to entrance.
             self.course = self.pose[2]
         self.speed_limit = .16
+        self.assisted = False
         self.observed_targets = []
         self.skipped = []
         self.trace = []
@@ -159,6 +169,9 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
 
     def execute(self, steps):
         for i, step in enumerate(steps):
+            self.search_heading = None
+            self.search_station = None
+            self.manual_gates.clear()
             self.step_index = i
             self.recovery_sites = []
             self.started = self.now
@@ -191,6 +204,99 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.vision_key = None
             self.note(f'完成第 {i+1} 步 {step["do"]}，实测位置 {self.here}')
             yield
+
+    def operator_frame(self):
+        pair = self.vision.pair
+        if pair:
+            try:
+                rgb = self.vision.bridge.imgmsg_to_cv2(pair[1], 'bgr8')
+                ok, jpg = cv2.imencode('.jpg', rgb)
+                if ok:
+                    return jpg.tobytes()
+            except (ValueError, RuntimeError, cv2.error):
+                pass
+        return None
+
+    def offer_control(self, reason):
+        self.command()
+        self.clear_path()
+        self.vision.reset()
+        self.phase = 'help'
+        self.help_started = self.now
+        self.search_station = None
+        self.manual_key = ''
+        self.note(f'等待人工接管：第 {self.step_index+1} 步，{reason}；位置 {self.pose}。Y 接管，N 取消',
+                  'Waiting for operator.', jpeg=self.operator_frame())
+
+    def await_operator(self, reason):
+        self.offer_control(reason)
+        yield
+
+    def operator_key(self, msg):
+        key = msg.data
+        if self.phase == 'help' and key == 'y':
+            self.phase = 'manual'
+            self.assisted = True
+            self.manual_tracker = JunctionTracker()
+            self.last_manual_log = -math.inf
+            self.manual_key = ''
+            self.note('已进入人工驾驶：方向键移动，空格停车，R 交还，F 确认已人工完成，N 取消')
+        elif self.phase in ('help', 'manual') and key == 'n':
+            self.stop()
+            self.note('已取消接管与任务')
+        elif self.phase == 'manual':
+            if key == 'f':
+                self.stop()
+                self.note('任务结果：操作员确认已人工完成')
+            elif key == 'r':
+                self.command()
+                self.manual_key = ''
+                self.vision.reset()
+                self.clearance_hold = self.clearance_recovery = None
+                self.recovery_sites.clear()
+                self.motion_revision += 1
+                self.deadline += self.now-self.help_started
+                self.resume_stamps = self.stamps.copy()
+                self.phase = 'refresh'
+                self.note(f'人工交还：位姿 {self.pose}，{len(self.manual_gates)} 处通道候选待复核',
+                          jpeg=self.operator_frame())
+            elif key in ('up','down','left','right','stop'):
+                now = time.monotonic()
+                if key != self.manual_key:
+                    self.note(f'人工按键 {key}，位姿 {self.pose}')
+                if self.manual_key != key or now-self.key_time > .25:
+                    self.key_start = now
+                self.manual_key, self.key_time = key, now
+                if key == 'stop':
+                    self.command()
+
+    def manual_tick(self):
+        now = time.monotonic()
+        key = self.manual_key
+        linear = angular = 0.
+        if key and now-self.key_time <= .25:
+            if key in ('up','down'):
+                speed = min(self.speed_limit, .1+.45*(now-self.key_start))
+                sign = 1 if key == 'up' else -1
+                hop = sign*(.10+.35*speed)
+                if (self.local_translation_clear(hop) and self.view.straight_clear(self.here,self.pose[2],hop)
+                        and not (sign > 0 and self.forward_blocked)):
+                    linear = sign*speed
+            elif key in ('left','right'):
+                angle = .22 if key == 'left' else -.22
+                if self.slow_turn_clear(angle):
+                    angular = angle
+        self.command(linear, angular)
+        if self.search_heading is not None:
+            gates = self.view.junctions(self.here,self.search_heading)
+            for gate in self.manual_tracker.update(gates,self.stamps['global']):
+                if not any(math.dist(gate.point,g.point)<.75 for g in self.manual_gates):
+                    self.manual_gates.append(gate)
+        if key and (now-self.key_time <= .25 or getattr(self, 'last_manual_motion', False)) and (
+                now-self.last_manual_log >= .5 or not (linear or angular) and getattr(self, 'last_manual_motion', False)):
+            self.note(f'人工驾驶 {key}，实际指令 v={linear:.3f} w={angular:.3f}，位姿 {self.pose}')
+            self.last_manual_log = now
+        self.last_manual_motion = bool(linear or angular)
 
     def vision_tick(self):
         if not self.vision_key:
@@ -284,6 +390,9 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         if self.phase == 'idle':
             return
         self.now = self.get_clock().now().nanoseconds*1e-9
+        if self.phase == 'help':
+            self.command()
+            return
         if self.phase == 'reading':
             self.command()
             if not self.pending.done():
@@ -305,13 +414,33 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             self.clear_path()
             self.report('Waiting for fresh RGB-D map and odometry.')
             return
+        if self.phase == 'manual':
+            self.manual_tick()
+            return
+        if self.phase == 'refresh':
+            self.command()
+            if any(self.stamps[k] <= t for k,t in self.resume_stamps.items()):
+                return
+            self.phase = 'active'
         try:
             if self.now > self.deadline:
-                raise Unmet('该步骤在允许的仿真时间内仍未完成')
-            if not self.clearance_ready():
+                self.deadline = self.now + 720.
+                self.offer_control('本步骤长时间没有完成，请协助换位或取消')
+                return
+            try:
+                if not self.clearance_ready():
+                    return
+            except Unmet as exc:
+                self.offer_control(str(exc))
                 return
             if self.status == 'Waiting for fresh RGB-D map and odometry.':
                 self.report(f'Online step {self.step_index+1}: observations resumed.')
+            if self.search_heading is not None:
+                if self.search_station is None or math.dist(self.here, self.search_station[0]) > .65:
+                    self.search_station = self.here, self.now
+                elif self.now-self.search_station[1] > 90.:
+                    self.offer_control('找行或路口时连续 90 仿真秒停留在同一观测区域')
+                    return
             self.vision_tick()
             next(self.program)
         except StopIteration:
@@ -320,7 +449,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.note('可执行部分结束，小车停车。已跳过：' + '、'.join(self.skipped),
                           'Instruction partially completed.')
             else:
-                self.note('所有已解析步骤均已完成，小车停车', 'Instruction complete.')
+                self.note(('人工协助后完成：' if self.assisted else '')+'所有已解析步骤均已完成，小车停车', 'Instruction complete.')
         except Unmet as exc:
             self.stop()
             self.note(f'第 {self.step_index+1} 步停止：{exc}',

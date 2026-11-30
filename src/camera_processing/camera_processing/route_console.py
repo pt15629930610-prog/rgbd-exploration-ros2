@@ -2,9 +2,48 @@
 
 import argparse
 import json
-from threading import Thread
+from threading import Event, Thread
 
 from .online_language import interpret_online
+
+
+def drive_keyboard(send, active, running):
+    import os
+    import select
+    import sys
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    keys = {b'A':'up', b'B':'down', b'C':'right', b'D':'left'}
+    pending = b''
+    try:
+        tty.setcbreak(fd)
+        while running() and active.is_set():
+            if not select.select([fd], [], [], .1)[0]:
+                continue
+            chunk = os.read(fd, 32)
+            if not chunk:
+                raise EOFError
+            pending += chunk
+            while pending:
+                if pending.startswith(b'\x1b'):
+                    if len(pending) < 3:
+                        break
+                    key = keys.get(pending[2:3]) if pending[1:2] in (b'[',b'O') else None
+                    pending = pending[3:]
+                else:
+                    key = {b' ':'stop', b'r':'r', b'f':'f', b'n':'n'}.get(pending[:1].lower())
+                    pending = pending[1:]
+                if key:
+                    send(key)
+                    if key in ('r','f','n'):
+                        return
+    except BaseException:
+        send('stop')
+        raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 def main():
@@ -36,7 +75,17 @@ def main():
     rclpy.init(args=ros_args)
     node = rclpy.create_node('route_console')
     pub = node.create_publisher(String, '/greenhouse/instruction', 5)
-    node.create_subscription(String, '/greenhouse/feedback', lambda msg: print(msg.data, flush=True), 10)
+    manual = node.create_publisher(String, '/greenhouse/manual', 10)
+    active = Event()
+    def feedback(msg):
+        if msg.data.startswith('已进入人工驾驶'):
+            active.set()
+        elif msg.data.startswith(('人工交还','已取消','任务结果','已停车','位姿出现跳变')):
+            active.clear()
+        print(msg.data, flush=True)
+    def send(key):
+        manual.publish(String(data=key))
+    node.create_subscription(String, '/greenhouse/feedback', feedback, 10)
     thread = None
 
     def display():
@@ -54,7 +103,14 @@ def main():
         print('输入自然语言路线，途中输入“停车”可取消。', flush=True)
         while rclpy.ok():
             text = input('指令 > ').strip()
-            if text:
+            if text.lower() == 'y':
+                active.clear()
+                send('y')
+                if active.wait(2.):
+                    drive_keyboard(send, active, rclpy.ok)
+            elif text.lower() == 'n':
+                send('n')
+            elif text:
                 pub.publish(String(data=text))
     except (KeyboardInterrupt, EOFError, ExternalShutdownException):
         pass

@@ -73,6 +73,7 @@ class ExecutionTests(unittest.TestCase):
         node.here = (0., 0.)
         node.now = 12.
         node.vision = Mock()
+        node.manual_gates = []
         node.route_history = RouteHistory()
         node.speed_limit = .16
         node.skipped = []
