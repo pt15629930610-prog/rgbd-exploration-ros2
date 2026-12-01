@@ -302,16 +302,29 @@ class MotionSkills:
         return not ((x >= min(0., distance)-.34-pad) & (x <= max(0., distance)+.34+pad)
                     & (abs(y) <= .275+pad)).any()
 
-    def aim(self, yaw):
+    def aim(self, yaw, *, required=True, stop=None):
         self.clear_path()
         start = self.now
         revision = getattr(self, 'motion_revision', 0)
         slow = False
+        retried = False
         while abs(wrap(yaw-self.pose[2])) > .065:
+            if stop and stop():
+                self.command()
+                return True
             if revision != getattr(self, 'motion_revision', 0):
                 revision, start = self.motion_revision, self.now
             if self.now-start > 22.:
-                yield from self.request_help('转向未达到要求的朝向')
+                self.command()
+                self.note(f'转向超时，当前位置 {self.here}，目标 {math.degrees(yaw):.0f}°，'
+                          f'实测 {math.degrees(self.pose[2]):.0f}°')
+                if not required:
+                    return False
+                if retried or not (yield from self.retreat_for_turn()):
+                    yield from self.request_help('转向超时且换位后仍无法完成要求的朝向')
+                    retried = False
+                else:
+                    retried = True
                 start = self.now
                 continue
             error = wrap(yaw-self.pose[2])
@@ -325,6 +338,9 @@ class MotionSkills:
                 yield
                 continue
             if tight:
+                if not required:
+                    self.command()
+                    return False
                 if not (yield from self.retreat_for_turn()):
                     yield from self.request_help(f'转向空间不足，已检查直线换位和分段车迹恢复，当前位姿 {self.pose}')
                 start = self.now
@@ -333,6 +349,7 @@ class MotionSkills:
             self.command(angular=max(-.46, min(.46, 1.45*error)))
             yield
         self.command()
+        return True
 
     def look(self, yaw):
         yield from self.aim(yaw)
@@ -340,6 +357,73 @@ class MotionSkills:
         while self.stamps['global'] <= settled:
             self.command()
             yield
+
+    def observe_heading(self, yaw, *, relocate=False, tried=None, stop=None):
+        """A failed camera pose is recoverable. Never hold the mission for one view."""
+        if tried is None:
+            tried = []
+        if not (yield from self.aim(yaw, required=False, stop=stop)):
+            if not relocate:
+                return False
+            tried.append(self.here)
+            paths = self.view.observation_paths(self.here,self.pose[2],yaw,tried)
+            for path in paths[:4]:
+                station = self.xy(path[-1])
+                tried.append(station)
+                # Tracking a previous candidate may have moved us. Replan from here.
+                path = self.view.path_to(self.here,station)
+                self.note(f'当前观测朝向不可用，先沿已知通路换至 {station}，再复核视角')
+                if not (yield from self.drive_path(path, stop=stop)):
+                    continue
+                if stop and stop():
+                    return True
+                if (yield from self.aim(yaw, required=False, stop=stop)):
+                    break
+            else:
+                return False
+        stamp = self.stamps['global']
+        while self.stamps['global'] <= stamp:
+            self.command()
+            yield
+        return True
+
+    def local_curve(self, point):
+        """Select a short forward arc that approaches the path and clears both maps."""
+        if self.forward_blocked:
+            return None
+        x,y,yaw = self.pose
+        error = wrap(bearing(self.here,point)-yaw)
+        speed = min(.16,self.speed_limit,math.dist(self.here,point))
+        if speed <= 0 or abs(error) > 1.05:
+            return None
+        hits = getattr(self,'local_hits',None)
+        best = None
+        for omega in (0., .25, -.25, .46, -.46):
+            px,py,angle = x,y,yaw
+            for _ in range(6):
+                px += .2*speed*math.cos(angle+.1*omega)
+                py += .2*speed*math.sin(angle+.1*omega)
+                angle += .2*omega
+                cell = self.view.cell((px,py))
+                if not inside(self.walk,cell) or not self.walk[cell] or self.view.clearance_map[cell] < .65 or not self.view.footprint_clear(
+                        (px,py),angle,known=True):
+                    break
+                if hits is not None:
+                    hx,hy,res = hits
+                    dx,dy = components((x,y),(px,py),yaw)
+                    c,s = math.cos(angle-yaw),math.sin(angle-yaw)
+                    pad = .045+.71*res
+                    if ((abs((hx-dx)*c+(hy-dy)*s)<=.34+pad)
+                            & (abs((hy-dy)*c-(hx-dx)*s)<=.275+pad)).any():
+                        break
+            else:
+                remain = math.dist((px,py),point)
+                if remain >= math.dist(self.here,point)-.02:
+                    continue
+                score = remain+.15*abs(wrap(bearing((px,py),point)-angle))-.08*min(.85,self.view.clearance_map[cell])
+                if best is None or score < best[0]:
+                    best = score, speed, omega
+        return best[1:] if best else None
 
     def drive_path(self, path, stop=None, *, tolerance=.12):
         """Track one observed path; return false if new evidence invalidates it."""
@@ -383,16 +467,21 @@ class MotionSkills:
                 last_progress, best = self.now, dist
             index = max(i, index)
             error = wrap(bearing(self.here, point)-self.pose[2])
+            if .15 < abs(error) <= 1.05 and self.view.clearance_map[start] < .85:
+                curve = self.local_curve(point)
+                if curve is not None:
+                    self.command(*curve)
+                    yield
+                    continue
             if self.tight_turn(error):
                 if self.slow_turn_clear(error):
-                    yield from self.aim(bearing(self.here, point))
-                    continue
+                    if (yield from self.aim(bearing(self.here, point), required=False, stop=stop)):
+                        continue
                 if sum(math.dist(self.here, p)<.3 for p in tight_sites) >= 2:
                     break
                 tight_sites.append(self.here)
                 if not (yield from self.retreat_for_turn()):
                     break
-                yield from self.aim(bearing(self.here, point))
                 self.motion_revision = getattr(self, 'motion_revision', 0)+1
                 continue
             angular = max(-.46, min(.46, 1.55*error))
@@ -510,8 +599,8 @@ class MotionSkills:
         if sides or seen:
             for name, sign in [('left', 1), ('right', -1)]:
                 if name in sides:
-                    yield from self.look(travel_yaw+sign*math.radians(75))
-                    seen.extend(collect())
+                    if (yield from self.observe_heading(travel_yaw+sign*math.radians(75))):
+                        seen.extend(collect())
             yield from self.look(travel_yaw)
             seen.extend(collect())
         return sorted(seen, key=lambda j: components(self.here, j.point, travel_yaw)[0])
@@ -567,7 +656,8 @@ class MotionSkills:
 
     def confirm_row(self, gate, yaw, label, face=None):
         face = yaw if face is None else face
-        yield from self.look(face)
+        if not (yield from self.observe_heading(face)):
+            return None
         self.vision_start('crop', label)
         def nearby(p):
             along, lateral = components(gate, p, yaw)
@@ -575,7 +665,8 @@ class MotionSkills:
 
         # Look at both shoulders; foliage beside the near edge can be outside the central frame.
         for angle in (0., .34, -.34):
-            yield from self.look(face+angle)
+            if not (yield from self.observe_heading(face+angle)):
+                continue
             start, initial = self.now, self.responses
             while self.now-start < 15. and self.responses-initial < 4:
                 match = self.match(nearby)
@@ -737,7 +828,7 @@ class MotionSkills:
                             choose_view = not all(self.view.footprint_clear(j.point,entry+turn*k/12,known=True)
                                                   for k in range(13))
                         if not choose_view:
-                            yield from self.travel(j.point)
+                            choose_view = not (yield from self.drive_path(gate_path))
                         verified_lane = False
                         for angle in directions:
                             if fresh:
@@ -748,16 +839,19 @@ class MotionSkills:
                                 if match and side_name in j.crop_sides:
                                     crop = match.point
                                     break
-                            if choose_view:
-                                options = self.view.row_views(self.here,self.pose[2],j.point,angle)
-                                if not options:
+                            face = angle
+                            if choose_view or not (yield from self.observe_heading(face)):
+                                alternatives = self.view.row_views(self.here,self.pose[2],j.point,angle)
+                                for _,station,face in alternatives:
+                                    if not choose_view and math.dist(station,self.here) < .35:
+                                        continue
+                                    self.note(f'选定观察位 {station}，行口 {j.point}，朝向 {math.degrees(face):.0f}°')
+                                    if (yield from self.drive_path(self.view.path_to(self.here,station))) and (
+                                            yield from self.observe_heading(face)):
+                                        choose_view = True
+                                        break
+                                else:
                                     continue
-                                _,station,face = options[0]
-                                self.note(f'选定观察位 {station}，行口 {j.point}，朝向 {math.degrees(face):.0f}°')
-                                yield from self.travel(station)
-                            else:
-                                face = angle
-                            yield from self.look(face)
                             side_name = 'left' if wrap(angle-yaw) > 0 else 'right'
                             refreshed = self.view.junctions(self.here, yaw)
                             if not (choose_view and side_name in j.crop_sides) and not any(math.dist(k.point, j.point) < .85 and side_name in k.crop_sides
@@ -774,10 +868,12 @@ class MotionSkills:
                                     if math.dist(station,self.here)<.25:
                                         continue
                                     self.note(f'选择观察位 {station}，观测行口 {j.point}，拍摄朝向 {math.degrees(face):.0f}°')
-                                    yield from self.travel(station)
+                                    if not (yield from self.drive_path(self.view.path_to(self.here,station))):
+                                        continue
                                     crop = yield from self.confirm_row(j.point,angle,step.get('label',''),face)
-                                    yield from self.travel(j.point)
-                                    break
+                                    if crop:
+                                        yield from self.travel(j.point)
+                                        break
                             if crop:
                                 break
                         if crop is None:
@@ -941,8 +1037,8 @@ class MotionSkills:
     def inspect_panel(self, panel, verified):
         """Look beside a measured door leaf from reachable, front-facing viewpoints."""
         normal = panel.heading
-        if self.view.turning_room[self.cell()]:
-            yield from self.look(bearing(self.here, panel.point))
+        if self.view.turning_room[self.cell()] and (
+                yield from self.observe_heading(bearing(self.here, panel.point),stop=verified)):
             start, responses = self.now, self.responses
             while self.now-start < 8. and self.responses-responses < 2 and not verified():
                 yield
@@ -957,7 +1053,9 @@ class MotionSkills:
                 if not inside(self.walk, cell) or not self.view.turning_room[cell]:
                     continue
                 path = astar(self.walk, self.cell(), cell, roomy=self.view.turning_room)
-                if path:
+                if path and self.view.turn_clear(point,
+                        bearing(self.xy(path[max(0,len(path)-5)]),point) if len(path)>1 else self.pose[2],
+                        bearing(point,aim)):
                     views.append((len(path), point, aim))
                     break
         for _, point, aim in sorted(views):
@@ -966,7 +1064,8 @@ class MotionSkills:
                 continue
             if verified():
                 return
-            yield from self.look(bearing(self.here, aim))
+            if not (yield from self.observe_heading(bearing(self.here, aim),stop=verified)):
+                continue
             start, responses = self.now, self.responses
             while self.now-start < 12. and self.responses-responses < 4 and not verified():
                 self.command()
@@ -989,6 +1088,7 @@ class MotionSkills:
         settled = []
         looked_from = []
         surveyed = []
+        attempted_stations = []
 
         def accepts(p):
             in_sector = direction is None or (math.dist(self.entrance[:2], p) > .45 and
@@ -1046,7 +1146,9 @@ class MotionSkills:
             if (kind in ('exit', 'door') and direction is not None and self.view.turning_room[self.cell()]
                     and all(math.dist(self.here, p) > 2.2 for p in looked_from)):
                 looked_from.append(self.here)
-                yield from self.look(direction)
+                if not (yield from self.observe_heading(direction,relocate=True,tried=attempted_stations,stop=verified)):
+                    failed_looks += 1
+                    continue
                 start, responses = self.now, self.responses
                 while self.now-start < 6. and self.responses == responses and not pending_gate():
                     yield
@@ -1087,7 +1189,8 @@ class MotionSkills:
                     continue
                 surveyed.append(self.here)
                 for i in range(8):
-                    yield from self.look(yaw+i*math.pi/4)
+                    if not (yield from self.observe_heading(yaw+i*math.pi/4,stop=verified)):
+                        break
                     start, n = self.now, self.responses
                     while self.now-start < 8. and self.responses-n < 2 and not verified() and not panel_hint():
                         yield
@@ -1095,7 +1198,10 @@ class MotionSkills:
                         break
                 # Retry frontiers on the refreshed map before selecting another station.
                 continue
-            yield from self.look(yaw+(0., math.pi/2, -math.pi/2, math.pi)[failed_looks])
+            if not (yield from self.observe_heading(yaw+(0., math.pi/2, -math.pi/2, math.pi)[failed_looks],
+                                                    relocate=True,tried=attempted_stations,stop=verified)):
+                failed_looks = 4
+                continue
             start, n = self.now, self.responses
             while self.now-start < 8. and self.responses-n < 2 and not verified() and not panel_hint():
                 yield

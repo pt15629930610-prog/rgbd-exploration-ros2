@@ -89,6 +89,32 @@ class RoadView:
     def footprint_clear(self, point, yaw, *, known):
         return self.footprint_blocker(point, yaw, known=known) is None
 
+    def turn_clear(self, point, heading, face):
+        turn = math.atan2(math.sin(face-heading), math.cos(face-heading))
+        return all(self.footprint_clear(point, heading+a, known=True)
+                   for a in np.linspace(0., turn, 2+int(abs(turn)/.10)))
+
+    def observation_paths(self, here, heading, face, tried):
+        """Nearby transit goals. Require a safe arrival turn, not target visibility."""
+        candidates = []
+        for forward, side in ((.7,0.), (1.3,0.), (1.9,0.), (.8,.8), (.8,-.8),
+                              (1.5,1.), (1.5,-1.), (0.,1.), (0.,-1.), (-.8,0.)):
+            cell = self.cell(offset(here, heading, forward, side))
+            if not inside(self.walk,cell) or not self.walk[cell]:
+                continue
+            station = self.xy(cell)
+            if any(math.dist(station,p)<.45 for p in tried):
+                continue
+            path = self.path_to(here,station)
+            if len(path)<2 or len(path)*self.resolution > 4.:
+                continue
+            x,y = self.xy(path[max(0,len(path)-5)])
+            entry = math.atan2(station[1]-y,station[0]-x)
+            if self.turn_clear(station,entry,face):
+                cost = len(path)*self.resolution + 2.*max(0.,.85-self.clearance_map[cell])
+                candidates.append((cost,path))
+        return [path for _,path in sorted(candidates)]
+
     def footprint_blocker(self, point, yaw, *, known):
         # SDF wheel envelope: 0.34 x 0.275 m half-extents. Pad for cell
         # quantization, sampling between poses and small tracking errors.
@@ -130,8 +156,7 @@ class RoadView:
             center = offset(gate,lane,1.5)
             face = math.atan2(center[1]-station[1],center[0]-station[0])
             turn = math.atan2(math.sin(face-entry),math.cos(face-entry))
-            if not all(self.footprint_clear(station,entry+a,known=True)
-                       for a in np.linspace(0.,turn,2+int(abs(turn)/.12))):
+            if not self.turn_clear(station,entry,face):
                 continue
             visible = 0.
             for target in shoulders:

@@ -107,6 +107,54 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_stalled_camera_turn_moves_to_free_ground_for_exit_and_crop(self):
+        from camera_processing.frontier_planner import traversable
+        for kind in ('exit','crop'):
+            with self.subTest(kind=kind):
+                robot = OnlineReplay()
+                robot.pose = (0.,0.,0.)
+                robot.grid[:] = 0
+                robot.grid[cell((0.,.65))] = 100
+                robot.walk = traversable(robot.grid,RESOLUTION,robot.cell())
+                robot.view = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+                robot.vision_start(kind)
+                action = robot.observe_heading(math.pi/2,relocate=True)
+                for _ in range(600):
+                    try:
+                        next(action)
+                    except StopIteration as result:
+                        self.assertTrue(result.value)
+                        break
+                    x,y,yaw = robot.pose
+                    # Reproduce the reported failure: turning stalls here but
+                    # forward motion is possible. Rotation works at a new station.
+                    angular = robot.angular if math.hypot(x,y)>.4 else 0.
+                    robot.pose = (x+.1*robot.linear*math.cos(yaw), y+.1*robot.linear*math.sin(yaw),
+                                  wrap(yaw+.1*angular))
+                    robot.now += .1
+                    robot.stamps['global'] = robot.now
+                    self.assertTrue(robot.view.footprint_clear(robot.here,robot.pose[2],known=True))
+                else:
+                    self.fail('未从受阻的观察姿态换位')
+                self.assertGreater(math.dist(robot.here,(0.,0.)),.4)
+                self.assertLess(abs(wrap(robot.pose[2]-math.pi/2)),.07)
+
+    def test_visual_confirmation_during_turn_stops_rotation(self):
+        robot = OnlineReplay()
+        robot.grid[:] = 0
+        robot.walk = robot.grid == 0
+        robot.view = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+        action = robot.observe_heading(math.pi/2,relocate=True,stop=lambda: robot.responses>=2)
+        next(action)
+        self.assertGreater(robot.angular,0.)
+        robot.responses = 2
+        next(action)
+        self.assertEqual((robot.linear,robot.angular),(0.,0.))
+        robot.stamps['global'] += .1
+        with self.assertRaises(StopIteration) as finished:
+            next(action)
+        self.assertTrue(finished.exception.value)
+
     def test_tracked_detour_past_post_on_observed_ground(self):
         from camera_processing.frontier_planner import traversable
         robot = OnlineReplay()
