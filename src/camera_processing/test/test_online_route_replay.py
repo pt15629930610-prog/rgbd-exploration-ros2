@@ -107,6 +107,69 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_offset_post_requires_a_lane_change_before_the_straight_pass(self):
+        from camera_processing.frontier_planner import traversable
+        robot = OnlineReplay()
+        robot.pose = (0.,0.,0.)
+        rows,cols = np.indices(robot.grid.shape)
+        x,y = ORIGIN[0]+(cols+.5)*RESOLUTION, ORIGIN[1]+(rows+.5)*RESOLUTION
+        post = (x-1.7)**2+(y-.11)**2 <= .20**2
+        robot.grid[:] = np.where(post | (abs(y)>.99),100,0)
+        robot.walk = traversable(robot.grid,RESOLUTION,robot.cell(),clearance=.50)
+        robot.view = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+        flanks = robot.view.gap_flanks(robot.here,0.)
+        self.assertIsNotNone(flanks)
+        motion = robot.pass_flank(0.,[])
+        for _ in range(1200):
+            try:
+                next(motion)
+            except StopIteration as done:
+                self.assertTrue(done.value,robot.events)
+                break
+            x,y,heading = robot.pose
+            if 1.55 < x < 1.9:
+                self.assertLess(y,-.38)
+                self.assertAlmostEqual(robot.angular,0.)
+            dt = .1
+            robot.pose = (x+dt*robot.linear*math.cos(heading),y+dt*robot.linear*math.sin(heading),
+                          wrap(heading+dt*robot.angular))
+            robot.now += dt
+            self.assertTrue(robot.view.footprint_clear(robot.here,robot.pose[2],known=True))
+        else:
+            self.fail('绕柱超时')
+        self.assertGreater(robot.here[0],2.3)
+
+    def test_straight_gap_requires_known_swept_width_and_exits_before_looking(self):
+        from camera_processing.frontier_planner import traversable
+        for gap,fill,passes in ((.82,100,True),(.60,100,False),(.60,-1,False)):
+            with self.subTest(gap=gap,fill=fill):
+                robot = OnlineReplay()
+                robot.pose = (0.,0.,0.)
+                rows,cols = np.indices(robot.grid.shape)
+                x = ORIGIN[0]+(cols+.5)*RESOLUTION
+                y = ORIGIN[1]+(rows+.5)*RESOLUTION
+                robot.grid[:] = np.where((x>.55)&(x<1.35)&(abs(y)>gap/2),fill,0)
+                robot.walk = traversable(robot.grid,RESOLUTION,robot.cell(),clearance=.50)
+                robot.view = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+                action = robot.pass_row_gap(0.,robot.here,[])
+                for _ in range(340):
+                    try:
+                        next(action)
+                    except StopIteration as result:
+                        self.assertEqual(result.value,passes)
+                        break
+                    self.assertEqual(robot.angular,0.)
+                    robot.pose = (robot.pose[0]+.1*robot.linear,0.,0.)
+                    robot.now += .1
+                    self.assertTrue(robot.view.footprint_clear(robot.here,0.,known=True))
+                else:
+                    self.fail('直穿未结束')
+                if passes:
+                    self.assertGreater(robot.here[0],1.35)
+                    self.assertTrue(robot.walk[robot.cell()])
+                else:
+                    self.assertEqual(robot.pose,(0.,0.,0.))
+
     def test_stalled_camera_turn_moves_to_free_ground_for_exit_and_crop(self):
         from camera_processing.frontier_planner import traversable
         for kind in ('exit','crop'):
@@ -360,6 +423,25 @@ class OnlineRouteReplayTest(unittest.TestCase):
         robot.exercise({'do':'seek','target':'door','side':'left'})
         robot.exercise({'do':'approach','distance':1.})
         self.assertAlmostEqual(math.dist(robot.here,(0.,11.)), 1., delta=.22)
+
+    def test_right_second_row_behind_post_then_patrol_and_exit(self):
+        robot = self.crop_and_door_robot()
+        rows,cols = np.indices(robot.truth.shape)
+        x = ORIGIN[0]+(cols+.5)*RESOLUTION
+        y = ORIGIN[1]+(rows+.5)*RESOLUTION
+        robot.truth[(x+5.87)**2+(y+1.83)**2 <= .20**2] = 100
+        robot.exercise({'do':'turn','side':'right'})
+        robot.exercise({'do':'seek','target':'row','ordinal':2})
+        gates = [p for message,p in robot.events if '现场确认 row 第' in message]
+        self.assertEqual(len(gates),2)
+        for point,expected in zip(gates,[(-6.,-3.11),(-6.,-6.22)]):
+            self.assertLess(math.dist(point,expected),.85)
+        robot.exercise({'do':'enter'})
+        robot.exercise({'do':'patrol'})
+        self.assertTrue(any('本行已完成 1 趟巡检' in m for m,_ in robot.events))
+        robot.exercise({'do':'seek','target':'door','side':'right'},'exit')
+        robot.exercise({'do':'exit'})
+        self.assertTrue(robot.crossed)
 
     def test_tight_exit_turn_requires_an_observed_retreat(self):
         robot = OnlineReplay()

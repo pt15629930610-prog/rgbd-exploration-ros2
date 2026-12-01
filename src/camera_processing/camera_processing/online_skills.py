@@ -293,12 +293,12 @@ class MotionSkills:
         self.command()
         return False
 
-    def local_translation_clear(self, distance):
+    def local_translation_clear(self, distance, *, margin=.045):
         hits = getattr(self, 'local_hits', None)
         if hits is None:
             return not getattr(self, 'turn_blocked', False)
         x, y, resolution = hits
-        pad = .045+.71*resolution
+        pad = margin+.71*resolution
         return not ((x >= min(0., distance)-.34-pad) & (x <= max(0., distance)+.34+pad)
                     & (abs(y) <= .275+pad)).any()
 
@@ -537,6 +537,204 @@ class MotionSkills:
             yield
         return False
 
+    def align_gap(self, axis):
+        """Align at the entry only while the full measured rotation stays free."""
+        start = self.now
+        self.footprint_motion = True
+        try:
+            while abs(wrap(axis-self.pose[2]))>.025:
+                yaw = self.pose[2]
+                angle = wrap(axis-yaw)
+                if self.now-start>24. or not self.view.turn_clear(self.here,yaw,axis,margin=.025):
+                    return False
+                hits = getattr(self,'local_hits',None)
+                if hits is not None:
+                    x,y,res = hits
+                    pad = .025+.71*res
+                    for i in range(1+math.ceil(abs(angle)/.09)):
+                        delta = math.copysign(min(i*.09,abs(angle)),angle)
+                        c,s = math.cos(delta),math.sin(delta)
+                        if ((abs(x*c+y*s)<=.34+pad) & (abs(y*c-x*s)<=.275+pad)).any():
+                            return False
+                # Four-wheel skid steering has a dead band near zero. Stop on
+                # measured heading instead of asymptotically reducing torque.
+                self.command(angular=math.copysign(min(.26,max(.16,1.6*abs(angle))),angle))
+                yield
+            return True
+        finally:
+            self.command()
+            self.footprint_motion = False
+
+    def straight_leg(self, end, axis, *, extend=False):
+        start, revision = self.here, getattr(self,'motion_revision',0)
+        begin = self.now
+        limit = math.dist(start,end) + (1.6 if extend else 0.)
+        self.footprint_motion = True
+        reached = False
+        try:
+            while getattr(self,'motion_revision',0) == revision:
+                remaining,lateral = components(self.here,end,self.pose[2])
+                if remaining <= .045:
+                    reached = remaining >= -.10 and abs(lateral)<.09
+                    room = self.walk[self.cell()] and self.view.turn_clear(self.here,self.pose[2],axis+math.pi/2)
+                    if extend and reached and math.dist(start,self.here)<limit and not room and self.view.straight_clear(
+                            self.here,self.pose[2],.28):
+                        end = offset(self.here,self.pose[2],.28)
+                        reached = False
+                        continue
+                    break
+                if (abs(lateral)>.13 or abs(wrap(self.pose[2]-axis))>.10 or
+                        self.now-begin>6.+limit/min(.08,self.speed_limit)):
+                    break
+                hop = min(remaining,.20)
+                if (self.forward_blocked or not self.local_translation_clear(hop,margin=.025)
+                        or not self.view.straight_clear(self.here,self.pose[2],hop,margin=.025)):
+                    break
+                speed = min(.12,self.speed_limit,.72*remaining)
+                # Hold the lane heading against skid. A straight command alone
+                # does not guarantee a straight measured trajectory in Gazebo.
+                error = wrap(axis-self.pose[2])
+                angular = max(-.12,min(.12,1.5*error)) if abs(error)>.025 else 0.
+                if angular and self.arc_blocker(speed,angular):
+                    break
+                self.command(speed,angular)
+                self.remember_position()
+                yield
+        finally:
+            self.command()
+            self.footprint_motion = False
+        return reached
+
+    def arc_blocker(self, speed, angular):
+        """Check the moving rectangle in both occupancy grids up to the braking horizon."""
+        hits = getattr(self,'local_hits',None)
+        for dt in (0., .16, .32, .48):
+            angle = angular*dt
+            dx = speed*dt if abs(angular)<1e-5 else speed*math.sin(angle)/angular
+            dy = 0. if abs(angular)<1e-5 else speed*(1.-math.cos(angle))/angular
+            c,s = math.cos(self.pose[2]),math.sin(self.pose[2])
+            center = self.here[0]+c*dx-s*dy,self.here[1]+s*dx+c*dy
+            blocker = self.view.footprint_blocker(center,self.pose[2]+angle,known=True,margin=.025)
+            if blocker:
+                return f'{blocker[0]} {self.xy(blocker[1])}'
+            if hits is not None:
+                x,y,res = hits
+                c,s = math.cos(angle),math.sin(angle)
+                pad = .025+.71*res
+                if ((abs((x-dx)*c+(y-dy)*s)<=.34+pad) &
+                        (abs((y-dy)*c-(x-dx)*s)<=.275+pad)).any():
+                    return '制动范围内有局部占据'
+        return None
+
+    def track_lane_offset(self, axis, length, side, *, prealign=True):
+        """Track a smooth lateral shift in the approach area using measured odometry."""
+        start, begin = self.here, self.now
+        preview = min(.22,length*.3)
+        fraction = preview/length
+        initial = axis+math.atan2(side*fraction**2*(3.-2.*fraction),preview)
+        if prealign and not (yield from self.align_gap(initial)):
+            return False
+        self.footprint_motion = True
+        try:
+            while self.now-begin < 12.+2.5*length/min(.10,self.speed_limit):
+                along, across = components(start, self.here, axis)
+                if along >= length-.025:
+                    return abs(across-side) < .075
+                t = min(1., max(0., (along+preview)/length))
+                desired = side*t*t*(3.-2.*t)
+                slope = 6.*side*t*(1.-t)/length
+                curvature = 6.*side*(1.-2.*t)/(length**2*(1.+slope*slope)**1.5)
+                error = wrap(axis+math.atan2(desired-across,preview)-self.pose[2])
+                speed = min(.12,self.speed_limit,.19/max(.1,abs(curvature)))/(1.+4.*abs(error))
+                target_rate = speed*curvature+2.4*error
+                measured_rate = getattr(self,'yaw_rate',target_rate)
+                angular = max(-.38, min(.38,target_rate+.55*(target_rate-measured_rate)))
+                # Validate the differential-drive arc in both maps up to braking.
+                if self.forward_blocked or not self.local_translation_clear(0.,margin=.025):
+                    self.note(f'绕障换道中止：局部 OCC 制动，实测位姿 {self.pose}')
+                    return False
+                blocker = self.arc_blocker(speed,angular)
+                if blocker:
+                    self.note(f'绕障换道中止：{blocker}，实测位姿 {self.pose}')
+                    return False
+                self.command(speed,angular)
+                self.remember_position()
+                yield
+        finally:
+            self.command()
+            self.footprint_motion = False
+        return False
+
+    def pass_flank(self, axis, attempted):
+        start = self.here
+        if not (yield from self.align_gap(axis)):
+            return False
+        flanks = self.view.gap_flanks(self.here,axis)
+        previous = [end for where,end in attempted if math.dist(self.here,where)<.20]
+        curve = flanks and self.view.gap_curve(self.here,axis,flanks,previous)
+        if not curve:
+            return False
+        _,length,side,end = curve
+        attempted.append((self.here,end))
+        self.note(f'绕障入口：从 {self.here} 用 {length:.2f} m 提前侧移 {side:+.2f} m，再直穿至 {end}')
+        entry_start = self.here
+        if not (yield from self.track_lane_offset(axis,length,side)):
+            along, across = components(entry_start,self.here,axis)
+            if along < .55*length or abs(across-side) > .085:
+                return False
+        # Wheel slip can put the chassis a few centimetres off the nominal
+        # tangent. Refit a straight lane from the actual pose after settling.
+        goals = []
+        for i in range(-6,7):
+            goal = offset(end,axis+math.pi/2,i*self.resolution*.5)
+            heading = bearing(self.here,goal)
+            if (abs(wrap(heading-axis)) <= .18 and self.view.turn_clear(self.here,self.pose[2],heading,margin=.025)
+                    and self.view.straight_clear(self.here,heading,math.dist(self.here,goal),margin=.025)):
+                goals.append((abs(i),abs(wrap(heading-axis)),heading,goal))
+        if not goals:
+            self.note(f'直穿前对齐未通过，实测位姿 {self.pose}')
+            return False
+        _,_,heading,end = min(goals)
+        if not (yield from self.align_gap(heading)):
+            return False
+        if not (yield from self.straight_leg(end,heading)):
+            self.note(f'直穿未到达目标，实测位姿 {self.pose}')
+            return False
+        self.note(f'直穿实际到达 {self.here}；在通道内换位复核行口')
+        if not self.walk[self.cell()] or not self.view.turn_clear(self.here,axis,axis+math.pi/2):
+            # Return toward the original aisle only after clearing the occluder.
+            _, lateral = components(start,self.here,axis)
+            yield from self.track_lane_offset(axis,.80,-lateral,prealign=False)
+        return True
+
+    def pass_row_gap(self, axis, origin, attempted):
+        self.command()
+        choices = self.view.gap_passages(self.here,self.pose[2],axis,origin,attempted)
+        for _,entry,end,path in choices:
+            if any(math.dist(entry,p)<.09 for p in attempted):
+                continue
+            attempted.append(entry)
+            if math.dist(self.here,entry)>.055:
+                if path:
+                    staged = yield from self.drive_path(self.view.path_to(self.here,entry),tolerance=.055)
+                else:
+                    approach = bearing(self.here,entry)
+                    if not (yield from self.align_gap(approach)):
+                        continue
+                    staged = yield from self.straight_leg(entry,approach)
+                if not staged:
+                    continue
+            if not (yield from self.align_gap(axis)):
+                continue
+            start = self.here
+            self.note(f'准备直穿：实测起点 {start}，已知空闲终点 {end}；通过期间保持车头方向')
+            reached = yield from self.straight_leg(end,axis,extend=True)
+            yield
+            if reached:
+                self.note(f'直穿实际到达 {self.here}，按新观测继续检查行口')
+                return True
+        return False
+
     def travel(self, point, *, straight=False, explore=False, precise=False, bypass=False):
         """Replan to a measured point. Extend a straight segment as its corridor becomes visible."""
         retries = 0
@@ -582,10 +780,10 @@ class MotionSkills:
                         nodes = None
                     retries = 0
 
-    def probe(self, travel_yaw, tracker, *, force=False):
+    def probe(self, travel_yaw, tracker, *, force=False, behind=.40):
         """Merge candidate observations across fresh maps and short, targeted side looks."""
         def collect():
-            observations = self.view.junctions(self.here, travel_yaw)
+            observations = self.view.junctions(self.here, travel_yaw, behind=behind)
             confirmed = tracker.update(observations, self.stamps['global'])
             events = getattr(self, 'stage_crossings', None)
             if events is not None:
@@ -732,6 +930,9 @@ class MotionSkills:
         counted, excluded, visited = memory['counted'], [], []
         ordered_rows = memory['ordered']
         failed_bypasses = set()
+        attempted_gaps, checked_views, scan_sites = [], [], []
+        gap_checks, attempted_flanks, retreats = [], [], []
+        behind = .40
         reversed_search = False
         detours, tried = [], []
         tracker = JunctionTracker()
@@ -740,7 +941,21 @@ class MotionSkills:
             self.row_reobserve = target == 'row'
             at_exit = row_exit is not None and math.dist(self.here, row_exit) <= .45
             fresh = memory.pop('fresh',False)
-            if (not fresh and not at_exit and not getattr(self, 'manual_gates', [])
+            flanks = None
+            if (target=='row' and behind<=.40 and not fresh and not at_exit and not getattr(self,'manual_gates',[])
+                    and self.view.clearance(self.here,yaw)<1.65
+                    and not any(components(origin,j.point,yaw)[0]>.55 and j.crop_sides
+                                for j in self.view.junctions(self.here,yaw))
+                    and all(math.dist(self.here,p)>.14 for p in gap_checks)):
+                gap_checks.append(self.here)
+                flanks = self.view.gap_flanks(self.here,yaw)
+                passed = flanks and (yield from self.pass_flank(yaw,attempted_flanks))
+                if flanks and not passed:
+                    passed = yield from self.pass_row_gap(yaw,origin,attempted_gaps)
+                if passed:
+                    behind = 1.85
+                    continue
+            if (behind<=.40 and not fresh and not at_exit and not getattr(self, 'manual_gates', [])
                     and self.view.clearance(self.here, yaw) < .65
                     and self.view.obstacle_ahead(self.here, yaw)
                     and not self.view.junctions(self.here, yaw)
@@ -753,9 +968,22 @@ class MotionSkills:
                 if memory.get('candidate'):
                     candidates.append(memory['candidate'])
             else:
-                yield from self.aim(yaw)
+                if behind<=.40:
+                    yield from self.aim(yaw)
                 forced = self.view.clearance(self.here, yaw) < .65
-                candidates = yield from self.probe(yaw, tracker, force=forced or at_exit)
+                candidates = yield from self.probe(yaw, tracker, force=forced or at_exit or behind>.4,behind=behind)
+                if behind>.40 and not any(j.crop_sides for j in candidates):
+                    view = self.view.occluded_row_view(self.here,yaw,origin,checked_views,
+                                                       just_passed=True,heading=self.pose[2])
+                    if view:
+                        _,path,face = view
+                        station = self.xy(path[-1])
+                        checked_views.append(station)
+                        self.note(f'直穿后选择观察位 {station}，朝向 {math.degrees(face):.0f}°，复核刚露出的行口')
+                        if (yield from self.drive_path(path)) and (yield from self.observe_heading(face)):
+                            candidates.extend((yield from self.probe(yaw,tracker,force=True,behind=behind)))
+                    candidates.sort(key=lambda j: components(origin,j.point,yaw)[0])
+                behind = .40
             hints = getattr(self, 'manual_gates', [])
             if hints:
                 candidates = sorted([*hints, *candidates], key=lambda j: components(origin, j.point, yaw)[0])
@@ -902,8 +1130,15 @@ class MotionSkills:
                 if target == 'row' and math.dist(self.here,j.point) > .25:
                     yield from self.travel(j.point)
             yield from self.aim(yaw)
-            path = self.view.advance(self.here, yaw, .72)
+            # Keep room to align while closing on a visible blocker. A full
+            # normal stride can leave the robot against its inflated boundary.
+            stride = .30 if target=='row' and self.view.compact_obstacle(self.here,yaw) else .72
+            path = self.view.advance(self.here, yaw, stride)
             if (yield from self.drive_path(path)):
+                continue
+            if target == 'row' and (flanks or not self.view.obstacle_ahead(self.here,yaw,2.1)) and (
+                    yield from self.pass_row_gap(yaw,origin,attempted_gaps)):
+                behind = 1.85
                 continue
             if target == 'row' and (yield from self.bypass_obstacle(yaw, origin, failed_bypasses,
                                                                     side_step=not rank_all)):
@@ -958,6 +1193,38 @@ class MotionSkills:
                     if not moved or math.dist(self.here, end) < .45:
                         visited.append(end)
                     continue
+            if target == 'row':
+                alternative = self.view.occluded_row_view(self.here,yaw,origin,checked_views)
+                if alternative:
+                    gain,path,face = alternative
+                    station = self.xy(path[-1])
+                    checked_views.append(station)
+                    self.note(f'尝试遮挡后的观察位 {station}，保持原搜索方向和计数 {len(counted)}/{ordinal}')
+                    if (yield from self.drive_path(path)):
+                        yield from self.observe_heading(face)
+                        behind = 1.85
+                    continue
+                if all(math.dist(self.here,p)>.55 for p in scan_sites):
+                    scan_sites.append(self.here)
+                    self.note(f'搜索轴前方不通，位姿 {self.pose}；补看障碍两肩后重新计算通路')
+                    for angle in (.72,-.72,1.35,-1.35):
+                        yield from self.observe_heading(yaw+angle)
+                    failed_bypasses.clear()
+                    continue
+                if len(retreats)<3:
+                    # Move back along the measured approach; the RGB-D camera
+                    # can then see an entry line behind the near occluding edge.
+                    prior = next((p for p in reversed(getattr(self,'approach_track',()))
+                                  if .8<math.dist(self.here,p)<1.6 and
+                                  all(math.dist(p,old)>.6 for old in scan_sites+retreats)),None)
+                    if prior:
+                        retreats.append(prior)
+                        trail = list(self.approach_track)
+                        trail = trail[trail.index(prior):]
+                        self.note(f'从障碍前沿已走车迹回到 {prior}，重新对准侧面通路')
+                        if (yield from self.retrace_to_room(trail,0.,goal=prior)):
+                            failed_bypasses.clear()
+                            continue
             reason = f'沿途已确认 {len(counted)}/{ordinal} 处 {target}，没有再观测到可达的指定路口'
             if seen is not None or not hasattr(self, 'await_operator'):
                 raise SearchExhausted(reason)

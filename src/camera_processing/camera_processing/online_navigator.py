@@ -463,6 +463,10 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         return encoded.tobytes() if ok else None
 
     def clearance_ready(self):
+        # Gap movements validate the current and swept rectangular footprint
+        # on both maps before each command, including the turn at the entry.
+        if getattr(self,'footprint_motion',False) is True and self.clearance_recovery is None:
+            return True
         if self.clearance_recovery is not None:
             try:
                 next(self.clearance_recovery)

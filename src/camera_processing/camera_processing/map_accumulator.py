@@ -32,9 +32,9 @@ LOCAL_FRAME = "camera_aligned"
 MAX_ODOM_DT = 0.25
 
 
-def mark_chassis_interior(grid, x, y):
-    """Seed only unknown cells under the measured chassis, inside its 0.42 m width."""
-    radius = .16
+def mark_chassis_interior(grid, x, y, yaw=0.):
+    """The 0.62 by 0.42 m chassis at its measured pose also observes free floor."""
+    radius = np.hypot(.31, .21)
     origin_y, origin_x = (-cells * MAP_RESOLUTION / 2 for cells in grid.shape)
     row = int(np.floor((y - origin_y) / MAP_RESOLUTION))
     col = int(np.floor((x - origin_x) / MAP_RESOLUTION))
@@ -46,7 +46,10 @@ def mark_chassis_interior(grid, x, y):
     dy = origin_y + (rows + .5) * MAP_RESOLUTION - y
     dx = origin_x + (cols + .5) * MAP_RESOLUTION - x
     patch = grid[rows[0]:rows[-1]+1, cols[0]:cols[-1]+1]
-    patch[(patch < 0) & (dy[:, None]**2 + dx**2 <= radius**2)] = 0
+    along = np.cos(yaw)*dx + np.sin(yaw)*dy[:, None]
+    across = np.cos(yaw)*dy[:, None] - np.sin(yaw)*dx
+    margin = MAP_RESOLUTION / np.sqrt(2)
+    patch[(patch < 0) & (abs(along) <= .31-margin) & (abs(across) <= .21-margin)] = 0
 
 
 # =====================================================
@@ -469,7 +472,7 @@ class MapAccumulator(Node):
         oy = gy[occupied_mask]
 
         self.global_grid[oy, ox] = 100
-        mark_chassis_interior(self.global_grid, robot_x, robot_y)
+        mark_chassis_interior(self.global_grid, robot_x, robot_y, robot_yaw)
 
     # =================================================
     # 8. 发布全局 OccupancyGrid

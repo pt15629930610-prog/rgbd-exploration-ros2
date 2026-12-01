@@ -86,12 +86,12 @@ class RoadView:
         stops = np.flatnonzero(~safe)
         return float(samples[max(0, stops[0]-1)]) if stops.size else limit
 
-    def footprint_clear(self, point, yaw, *, known):
-        return self.footprint_blocker(point, yaw, known=known) is None
+    def footprint_clear(self, point, yaw, *, known, margin=.045):
+        return self.footprint_blocker(point, yaw, known=known, margin=margin) is None
 
-    def turn_clear(self, point, heading, face):
+    def turn_clear(self, point, heading, face, *, margin=.045):
         turn = math.atan2(math.sin(face-heading), math.cos(face-heading))
-        return all(self.footprint_clear(point, heading+a, known=True)
+        return all(self.footprint_clear(point, heading+a, known=True, margin=margin)
                    for a in np.linspace(0., turn, 2+int(abs(turn)/.10)))
 
     def observation_paths(self, here, heading, face, tried):
@@ -115,11 +115,11 @@ class RoadView:
                 candidates.append((cost,path))
         return [path for _,path in sorted(candidates)]
 
-    def footprint_blocker(self, point, yaw, *, known):
+    def footprint_blocker(self, point, yaw, *, known, sweep=0., margin=.045):
         # SDF wheel envelope: 0.34 x 0.275 m half-extents. Pad for cell
         # quantization, sampling between poses and small tracking errors.
-        pad = self.resolution*.71 + .045
-        length, width = .34+pad, .275+pad
+        pad = self.resolution*.71 + margin
+        length, width = .34+pad+sweep*.5, .275+pad
         r, c = self.cell(point)
         radius = math.ceil(math.hypot(length, width)/self.resolution)+1
         rows = np.arange(r-radius, r+radius+1)
@@ -173,10 +173,9 @@ class RoadView:
                 ranked.append((score,station,face))
         return sorted(ranked, key=lambda item:item[0],reverse=True)
 
-    def straight_clear(self, point, yaw, distance):
-        samples = max(1, math.ceil(abs(distance)/self.resolution))
-        return all(self.footprint_clear(offset(point, yaw, distance*i/samples), yaw, known=True)
-                   for i in range(samples+1))
+    def straight_clear(self, point, yaw, distance, *, margin=.045):
+        middle = offset(point,yaw,distance*.5)
+        return self.footprint_blocker(middle,yaw,known=True,sweep=abs(distance),margin=margin) is None
 
     def observed_dead_end(self, point, yaw, *, banks=True):
         """Require a measured cap across the chassis and banks on both sides."""
@@ -228,7 +227,7 @@ class RoadView:
                 return True
         return False
 
-    def junctions(self, point, yaw, horizon=3.):
+    def junctions(self, point, yaw, horizon=3., *, behind=.40):
         """Detect branches along an observed aisle, sorted along the approach direction."""
         sides = []
         for name, sign in [('left', 1), ('right', -1)]:
@@ -238,7 +237,7 @@ class RoadView:
                 if along[hi]-along[lo] < .12:
                     continue
                 middle = (along[hi]+along[lo])/2
-                if -.40 <= middle <= horizon:
+                if -behind <= middle <= horizon:
                     sides.append((middle, name, sign))
         grouped = []
         for at, name, sign in sorted(sides):
@@ -284,10 +283,126 @@ class RoadView:
     def path_to(self, point, goal):
         return astar(self.walk, self.cell(point), self.cell(goal))
 
-    def obstacle_ahead(self, point, yaw):
-        raw, _ = self._sample(point, yaw, np.arange(.2, 1.2, self.resolution)[:, None],
+    def obstacle_ahead(self, point, yaw, distance=1.2):
+        raw, _ = self._sample(point, yaw, np.arange(.2, distance, self.resolution)[:, None],
                               np.array([-.22, 0., .22])[None, :])
         return bool((raw >= 50).any())
+
+    def row_view_gain(self, point, yaw):
+        """Score first unknown cells visible within the camera fan, stopping at occluders."""
+        ranges = np.arange(.15, 3.2, .12)[:,None]
+        angles = np.linspace(-.49,.49,17)[None,:]
+        raw,_ = self._sample(point,yaw,ranges*np.cos(angles),ranges*np.sin(angles))
+        first = (raw != 0).argmax(axis=0)
+        return float(np.mean((raw[first,np.arange(raw.shape[1])] < 0) / (1.+.2*ranges[first,0])))
+
+    def gap_flanks(self, point, axis):
+        """Find known, body-wide lanes beside an actually observed obstruction."""
+        ahead = np.arange(.25, 2.36, self.resolution)
+        raw, _ = self._sample(point, axis, ahead[:, None], np.array([-.22, 0., .22])[None, :])
+        hits = ahead[(raw >= 50).any(axis=1)]
+        if not len(hits):
+            return None
+        near = hits[0]
+        sides = np.arange(-1.3, 1.301, self.resolution/2)
+        # Test the narrow part before spending time looking for an approach.
+        lanes = [s for s in sides if abs(s) > .20 and
+                 self.straight_clear(offset(point, axis, near, s), axis, .50)]
+        return (near, lanes) if lanes else None
+
+    def compact_obstacle(self, point, axis):
+        """A depth return in our track with measured free floor beside its front face."""
+        ranges = np.arange(.25,2.36,self.resolution)
+        raw,_ = self._sample(point,axis,ranges[:,None],np.array([-.22,0.,.22])[None,:])
+        hit = ranges[(raw>=50).any(axis=1)]
+        if not len(hit):
+            return False
+        sides = np.arange(-1.30,1.31,self.resolution)
+        cross,_ = self._sample(point,axis,hit[0]+np.array([-.10,0.,.10])[:,None],sides[None,:])
+        return any(sides[hi]-sides[lo] >= .68 for lo,hi in runs((cross==0).all(axis=0)))
+
+    def gap_curve(self, point, axis, flanks, tried):
+        """Shift laterally in open ground, with zero curvature requested in the gap."""
+        near, lanes = flanks
+        best = None
+        for side in lanes:
+            end = offset(point, axis, near+.9, side)
+            if any(math.dist(end, old) < .10 for old in tried):
+                continue
+            for length in (near-.48, near-.30, near-.12, near):
+                if length < max(.50, 1.25*abs(side)):
+                    continue
+                entry = offset(point, axis, length, side)
+                if not self.straight_clear(entry, axis, near+.9-length):
+                    continue
+                margins = []
+                for t in np.linspace(0., 1., 2+math.ceil(length/(self.resolution*.65))):
+                    center = offset(point, axis, length*t, side*t*t*(3.-2.*t))
+                    heading = axis + math.atan2(6.*side*t*(1.-t),length)
+                    if not self.footprint_clear(center, heading, known=True):
+                        break
+                    margins.append(self.clearance_map[self.cell(center)])
+                else:
+                    score = min(min(margins), self.clearance_map[self.cell(offset(point,axis,near,side))])
+                    # Straighten before the nose reaches the obstruction. Steering
+                    # to the very edge leaves no room to absorb four-wheel skid.
+                    score -= .65*max(0.,length+.42-near) + .035*abs(side)/length
+                    if best is None or score > best[0]:
+                        best = score, length, side, end
+        return best
+
+    def gap_passages(self, here, heading, axis, origin, attempted):
+        """Stage on traversable ground, then use the aligned rectangular footprint."""
+        choices = []
+        lateral = -(here[0]-origin[0])*math.sin(axis)+(here[1]-origin[1])*math.cos(axis)
+        forward = np.arange(.3,2.01,.10)
+        raw,_ = self._sample(here,axis,forward[:,None],np.array([-.27,0.,.27])[None,:])
+        hits = forward[(raw>=50).any(axis=1)]
+        # An endpoint immediately in front of the post makes the next turn harder.
+        min_progress = hits[0]+.18 if len(hits) else .45
+        for back in (.9,1.2,.55,0., -.55,-1.):
+            for side in np.arange(-1.25,1.26,self.resolution):
+                if abs(side+lateral)>1.65:
+                    continue
+                entry = offset(here,axis,back,side)
+                if any(math.dist(entry,p)<.09 for p in attempted):
+                    continue
+                if not self.straight_clear(entry,axis,.45):
+                    continue
+                if math.dist(entry,here)<.025:
+                    path = [self.cell(here)]
+                    arrival = heading
+                else:
+                    dx,dy = entry[0]-here[0],entry[1]-here[1]
+                    arrival = math.atan2(dy,dx)
+                    if self.turn_clear(here,heading,arrival) and self.straight_clear(here,arrival,math.hypot(dx,dy)):
+                        path = []
+                    else:
+                        path = self.path_to(here,entry)
+                        if not path or len(path)*self.resolution>2.6:
+                            continue
+                        a,b = self.xy(path[max(0,len(path)-5)]), self.xy(path[-1])
+                        arrival = math.atan2(b[1]-a[1],b[0]-a[0])
+                if not self.turn_clear(entry,arrival,axis):
+                    continue
+                narrow = False
+                best = None
+                for d in np.arange(.10,2.11,.10):
+                    end = offset(entry,axis,d)
+                    if not self.straight_clear(offset(entry,axis,d-.10),axis,.10):
+                        break
+                    narrow |= not self.walk[self.cell(end)]
+                    if not narrow or d+back < min_progress:
+                        continue
+                    roomy = self.walk[self.cell(end)] and self.turn_clear(end,axis,axis+math.pi/2)
+                    score = 2.*roomy + d+back-.5*max(math.dist(here,entry),len(path)*self.resolution)
+                    if best is None or score>best[0]:
+                        best = score,entry,end,path
+                    if roomy:
+                        break
+                if best is not None:
+                    choices.append(best)
+        return sorted(choices,key=lambda c:c[0],reverse=True)
 
     def aisle_bypass(self, point, yaw, origin, tried, *, side_step=True):
         """Seek forward progress within the observed strip around the search aisle."""
@@ -315,6 +430,34 @@ class RoadView:
                 return min(paths, key=lambda p: len(p)*self.resolution
                            - .6*min(1.1,self.clearance_map[p[-1]]))
         return []
+
+    def occluded_row_view(self, here, axis, origin, visited, *, just_passed=False, heading=None):
+        """Reach a shoulder of the same search aisle and look into its occlusion."""
+        options = []
+        # Immediately after passing, stay close enough to check the first exposed mouth.
+        forwards = (0.,.35,.65) if just_passed else (.65,1.3,1.9)
+        for forward in forwards:
+            for side in (-1.3,-.65,0.,.65,1.3):
+                end = offset(here,axis,forward,side)
+                across = -(end[0]-origin[0])*math.sin(axis)+(end[1]-origin[1])*math.cos(axis)
+                if abs(across)>1.8 or any(math.dist(end,p)<.55 for p in visited):
+                    continue
+                path = self.path_to(here,end)
+                if not path or len(path)*self.resolution>(1.25 if just_passed else 4.5):
+                    continue
+                # A route through a different parallel aisle changes encounter order.
+                if any(abs(-(x-origin[0])*math.sin(axis)+(y-origin[1])*math.cos(axis))>1.9
+                       for x,y in map(self.xy,path)):
+                    continue
+                a,b = self.xy(path[max(0,len(path)-5)]),self.xy(path[-1])
+                arrival = (heading if len(path)==1 and heading is not None else
+                           math.atan2(b[1]-a[1],b[0]-a[0]))
+                for sign in (-1,1):
+                    face = axis+sign*math.radians(68)
+                    gain = self.row_view_gain(end,face)
+                    if gain>.05 and self.turn_clear(end,arrival,face):
+                        options.append((gain-.08*len(path)*self.resolution,path,face))
+        return max(options,key=lambda c:c[0]) if options else None
 
     def replan_after_turn(self, point, goal, failed):
         start, end = self.cell(point), self.cell(goal)
