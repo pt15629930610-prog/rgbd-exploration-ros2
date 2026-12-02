@@ -11,6 +11,22 @@ def compile_items(text, *items):
 
 
 class LanguageTests(unittest.TestCase):
+    def test_retry_preserves_row_order_when_model_invents_a_direction(self):
+        text = '先左拐，到最后一条作物行巡一圈，然后从右门出去'
+        def answer(server,prompt,quote,schema,tokens):
+            if '左拐' in quote and '巡' in quote:
+                return {'动作序列':[{'原文':'到最右的作物行巡一圈','动作':'巡检'}]}
+            if '巡' in quote:
+                fields = schema['properties']['动作序列']['items']['properties']
+                span = quote if 'enum' in fields['原文'] else quote.replace('最后','最右')
+                return {'动作序列':[{'原文':span,'动作':'巡检'}]}
+            verb = '转向' if '左拐' in quote else '穿过'
+            return {'动作序列':[{'原文':quote,'动作':verb}]}
+        with patch('camera_processing.online_language.ask',side_effect=answer):
+            plan = interpret_online('unused',text)
+        self.assertEqual([s['do'] for s in plan],['turn','seek','enter','patrol','seek','exit'])
+        self.assertEqual((plan[0]['side'],plan[1]['order'],plan[4]['side']),('left','last','right'))
+
     def test_pasted_build_command_never_starts_motion(self):
         q = ('source /opt/ros/humble/setup.bash && colcon build --packages-select '
              'camera_processing --symlink-install && source install/setup.bash以1米/秒的速度行驶，先右拐')

@@ -79,6 +79,15 @@ class SkipTask(Exception):
 
 
 @dataclass
+class PatrolHint:
+    key: tuple
+    point: tuple
+    station: tuple
+    heading: float | None
+    panel_only: bool = False
+
+
+@dataclass
 class Feature:
     kind: str
     point: tuple
@@ -1384,6 +1393,39 @@ class MotionSkills:
             if kind == 'exit':
                 return self.match(new_panel, self.panels, outward=direction)
             return None
+
+        # Revisit the camera pose, never the potentially occupied object cell.
+        # Old hints cannot satisfy verified(), which uses this search's fresh frames.
+        if step.get('ordinal',1)==1:
+            options = []
+            for hint in getattr(self,'patrol_hints',[]):
+                if hint.key != (kind,step.get('label','')) or not accepts(hint.point):
+                    continue
+                if (kind=='exit' and direction is not None and hint.heading is not None
+                        and math.cos(hint.heading-direction)<.5):
+                    continue
+                path = self.view.path_to(self.here,hint.station)
+                if path:
+                    options.append((hint.panel_only,len(path),hint.point,hint.station))
+            def fresh_cue():
+                return verified() or pending_gate()
+            for _,_,point,station in sorted(options)[:2]:
+                if fresh_cue():
+                    break
+                self.note(f'采用巡检线索：回到观测位 {station}，重新核实疑似 {kind} {point}')
+                path = self.view.path_to(self.here,station)
+                if not (yield from self.drive_path(path,stop=fresh_cue)):
+                    continue
+                if fresh_cue():
+                    break
+                if not (yield from self.observe_heading(bearing(self.here,point),stop=fresh_cue)):
+                    continue
+                start,responses = self.now,self.responses
+                while not fresh_cue() and self.now-start<8. and self.responses-responses<3:
+                    self.command()
+                    yield
+            if options and not fresh_cue():
+                self.note('巡检线索未能在当前视角复核，继续按实时地图寻找目标')
 
         while True:
             m = verified()

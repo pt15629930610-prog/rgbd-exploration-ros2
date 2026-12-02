@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 from camera_processing.online_roads import RoadView
-from camera_processing.online_skills import Feature, MotionSkills, Unmet, crossed_threshold, wrap
+from camera_processing.online_skills import Feature, MotionSkills, PatrolHint, Unmet, crossed_threshold, wrap
 from camera_processing.frontier_planner import obstacle_distance
 from camera_processing.online_vision import depth_openings
 from test_greenhouse_route import ORIGIN, RESOLUTION, SimulatedRoute, cell
@@ -107,6 +107,19 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_exit_revisits_matching_patrol_hint_and_confirms_with_fresh_frames(self):
+        robot = OnlineReplay()
+        robot.truth[:] = robot.grid[:] = 0
+        robot.pose = (-4.,-8.,0.)
+        robot.patrol_hints = [PatrolHint(('exit',''),(0.,10.),(-4.,-7.),0.),
+                              PatrolHint(('exit',''),(.4,-10.8),(0.,-8.),-math.pi/2,True)]
+        robot.exercise({'do':'seek','target':'door','side':'right'},'exit')
+        visits = [m for m,_ in robot.events if '采用巡检线索' in m]
+        self.assertEqual(len(visits),1)
+        self.assertIn('(0.0, -8.0)',visits[0])
+        self.assertEqual(robot.feature.point,(0.,-11.))
+        self.assertGreaterEqual(robot.responses,2)
+
     def test_offset_post_requires_a_lane_change_before_the_straight_pass(self):
         from camera_processing.frontier_planner import traversable
         robot = OnlineReplay()

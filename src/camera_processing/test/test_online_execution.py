@@ -5,10 +5,30 @@ from unittest.mock import Mock
 
 import numpy as np
 from camera_processing.online_navigator import OnlineNavigator
-from camera_processing.online_skills import RouteHistory, SkipTask, Unmet
+from camera_processing.online_skills import PatrolHint, RouteHistory, SkipTask, Unmet
+from camera_processing.online_vision import Evidence
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_patrol_glances_at_future_exit_without_interrupting_motion(self):
+        node = self.robot()
+        node.patrol_hints = []
+        node.run_skill.side_effect = lambda step,following: iter([None])
+        node.vision_key = None
+        point,pose = (1.,-3.),(1.,-1.,-1.57)
+        node.vision.poll.return_value = Evidence(12.,pose,'exit',None,None,'',b'',
+                                                 panel=(point,-1.57))
+        route = [{'do':'patrol'}, {'do':'seek','target':'door','side':'right'}, {'do':'exit'}]
+        program = OnlineNavigator.execute(node,route)
+        next(program)
+        self.assertEqual(node.upcoming_looks,[('exit','')])
+        OnlineNavigator.vision_tick(node)
+        OnlineNavigator.vision_tick(node)
+        self.assertEqual(node.patrol_hints,[PatrolHint(('exit',''),point,pose[:2],-1.57,True)])
+        node.vision.poll.assert_called_once_with('exit',12.,'')
+        node.command.assert_not_called()
+        program.close()
+
     def test_failed_row_skips_dependent_actions_then_seeks_left_door(self):
         node = self.robot()
         node.independent_goal = OnlineNavigator.independent_goal

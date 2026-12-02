@@ -19,7 +19,7 @@ from .frontier_explorer import FrontierExplorer, seconds
 from .frontier_planner import obstacle_distance
 from .online_language import interpret_online
 from .online_roads import JunctionTracker, RoadView, offset
-from .online_skills import MotionSkills, Reobserve, RouteHistory, SkipTask, Unmet, crossed_threshold
+from .online_skills import MotionSkills, PatrolHint, Reobserve, RouteHistory, SkipTask, Unmet, crossed_threshold
 from .online_vision import LiveVision
 
 
@@ -163,6 +163,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.speed_limit = .16
         self.assisted = False
         self.observed_targets = []
+        self.patrol_hints = []
         self.skipped = []
         self.trace = []
         self.pending = self.worker.submit(interpret_online, self.server, text, self.trace)
@@ -191,6 +192,20 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.deadline = self.now + 3600.
             self.vision_key = None
             self.vision.reset()
+            self.upcoming_looks = []
+            self.next_glance = self.now
+            if step['do'] in ('patrol','loop','patrol_rows','traverse_row'):
+                for j in range(i+1,len(steps)):
+                    future = steps[j]
+                    kind = future.get('target')
+                    if (future['do'] != 'seek' or kind not in ('door','exit','object','crop')
+                            or future.get('ordinal',1) != 1):
+                        continue
+                    if kind == 'door' and j+1<len(steps) and steps[j+1]['do']=='exit':
+                        kind = 'exit'
+                    key = kind,future.get('label','')
+                    if key not in self.upcoming_looks:
+                        self.upcoming_looks.append(key)
             self.clear_path()
             if step['do'] == 'unsupported' and not step.get('dependent', True):
                 self.command()
@@ -224,6 +239,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 yield
                 continue
             finally:
+                self.upcoming_looks = []
                 self.step_running = False
                 self.route_history.checkpoint()
             self.command()
@@ -415,6 +431,24 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
 
     def vision_tick(self):
         if not self.vision_key:
+            if getattr(self,'upcoming_looks',None) and self.now >= self.next_glance:
+                kind,label = self.upcoming_looks[0]
+                e = self.vision.poll(kind,self.now,label)
+                if e is not None:
+                    self.upcoming_looks.append(self.upcoming_looks.pop(0))
+                    self.next_glance = self.now+3.
+                    if not e.error and (e.point is not None or e.panel is not None):
+                        panel_only = e.point is None
+                        point,normal = e.panel if panel_only else (e.point,e.heading)
+                        hint = PatrolHint((kind,label),point,e.pose[:2],normal,panel_only)
+                        old = next((h for h in self.patrol_hints if h.key==hint.key and
+                                    math.dist(h.point,point)<.75 and math.dist(h.station,hint.station)<1.5),None)
+                        if old is None or (old.panel_only and not panel_only):
+                            if old is not None:
+                                self.patrol_hints.remove(old)
+                            self.patrol_hints.append(hint)
+                            del self.patrol_hints[:-32]
+                            self.note(f'巡检途中顺带记录疑似 {label or kind} {point}，观测位 {e.pose[:2]}')
             return
         kind, label = self.vision_key
         evidence = self.vision.poll(kind, self.now, label)
@@ -525,6 +559,8 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
             try:
                 steps = self.pending.result()
             except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
+                if self.trace:
+                    self.note('\n'.join(self.trace))
                 self.stop()
                 self.note(f'模型解析未完成 {exc}', 'Instruction unavailable.')
                 return

@@ -540,6 +540,7 @@ def interpret_span(server, instruction, diagnostics, prior=()):
     prompt = PROMPT
     schema = SCHEMA
     for attempt in range(2):
+        answer = None
         try:
             answer = ask(server, prompt, instruction, schema, 1100)
             compile_semantics(answer, instruction, prior=prior)
@@ -547,12 +548,14 @@ def interpret_span(server, instruction, diagnostics, prior=()):
             ground_objects(server, answer['动作序列'])
             plan = compile_semantics(answer, instruction, trace, prior)
         except ValueError as exc:
+            if diagnostics is not None and answer is not None:
+                diagnostics.append('分句校验未通过 '+str(exc)+'；模型原答 '+json.dumps(answer,ensure_ascii=False))
             if attempt:
                 raise
             prompt = PROMPT + '\n上次输出校验失败，请修正：' + str(exc)
             # A short isolated request can be copied exactly by the response grammar.
             if (len(instruction) <= 24 and not COMPOUND_ROW.search(instruction)
-                    and not re.search(r'[,，。；;、再后并又顺]|接着|同时|末了|随后', instruction)):
+                    and not re.search(r'[,，。；;、再并又顺]|(?<!最)后|接着|同时|末了|随后', instruction)):
                 item = dict(ITEM, properties={**FIELDS, '原文': {'enum': [instruction]}})
                 schema = dict(SCHEMA, properties={'动作序列': {'type': 'array', 'items': item,
                                                            'minItems': 1, 'maxItems': 1}})
@@ -631,6 +634,9 @@ def _interpret_online(server, instruction, diagnostics):
         # If both model attempts merge two explicit motions, submit the original
         # spans independently. Keep each landmark and its modifiers together.
         separated = COMPOUND_ROW.sub(lambda m: (m['first'] or m['row'])+'；', instruction)
+        # An immediate turn followed by a destination is two independent
+        # predicates. Keep the destination and its ordinal together on retry.
+        separated = re.sub('('+TURN_WORD+r')[，,]\s*(?=(?:到|去|前往|驶向|遇到|看到))',r'\1；',separated)
         parts = [s.strip() for s in re.split(r'[。；;]|[，,]\s*(?=再|回|先|最后|末了)|[，,]?\s*(?:然后|接着|随后)', separated) if s.strip()]
         if not 2 <= len(parts) <= 8 or CONDITION.search(instruction):
             raise
