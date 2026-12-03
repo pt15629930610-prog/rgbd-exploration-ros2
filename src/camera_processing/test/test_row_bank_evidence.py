@@ -23,8 +23,8 @@ class RowBankEvidenceTests(unittest.TestCase):
         first = SimpleNamespace(stamp=91.6, point=(-3.2743, -1.9967))
         second = SimpleNamespace(stamp=95.6, point=(-3.9323, -2.0793))
         robot = SimpleNamespace(now=96., images=[first, second])
-        self.assertIs(MotionSkills.row_bank_match(robot, gate, 0.), second)
+        self.assertEqual(MotionSkills.confirmed_banks(robot, gate, 0.), {1: second})
         for stamp, point in [(95.6, (-3.93, -4.31)), (91.6, second.point),
                              (95.6, None), (95.6, (-1.2, -2.08))]:
             robot.images = [first, SimpleNamespace(stamp=stamp, point=point)]
-            self.assertIsNone(MotionSkills.row_bank_match(robot, gate, 0.))
+            self.assertFalse(MotionSkills.confirmed_banks(robot, gate, 0.))

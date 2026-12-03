@@ -8,7 +8,9 @@ import numpy as np
 
 from camera_processing.online_roads import RoadView
 from camera_processing.online_language import compile_semantics
-from camera_processing.online_skills import Feature, MotionSkills, PatrolHint, Unmet, crossed_threshold, wrap
+from camera_processing.online_skills import (
+    Feature, MotionSkills, PatrolHint, SearchExhausted, Unmet, crossed_threshold, wrap,
+)
 from camera_processing.frontier_planner import obstacle_distance
 from camera_processing.online_vision import depth_openings
 from test_greenhouse_route import ORIGIN, RESOLUTION, SimulatedRoute, cell
@@ -42,11 +44,22 @@ class OnlineReplay(MotionSkills, SimulatedRoute):
             point = (0., -11.) if exit else self.crop_point
             angle = math.atan2(point[1]-self.pose[1], point[0]-self.pose[0])
             self.responses += 1
+            if self.vision_key[0] == 'crop' and getattr(self, 'row_reobserve', False):
+                plants = [(x,y) for x in (-4.7,-3.,-1.2,1.2,3.,4.7)
+                          for y in (-7.65,-4.65,-1.55,1.55,4.65,7.65)]
+                visible = [p for p in plants if abs(wrap(math.atan2(
+                    p[1]-self.pose[1], p[0]-self.pose[0])-self.pose[2])) < math.pi/6]
+                if not visible:
+                    return
+                point = min(visible, key=lambda p: math.dist(self.here, p))
+                angle = math.atan2(point[1]-self.pose[1], point[0]-self.pose[0])
             if abs(wrap(angle-self.pose[2])) < math.pi/6 and math.dist(point, self.here) < 4.9:
                 if exit and any(self.truth[cell(xy)] for xy in np.linspace(self.here, point, 120)):
                     return
                 self.images.append(SimpleNamespace(stamp=self.now, point=point, pose=self.pose,
-                                                   heading=-math.pi/2 if exit else None))
+                                                   heading=-math.pi/2 if exit else (
+                                                       getattr(self, 'door_normal', 0.)
+                                                       if self.vision_key[0]=='door' else None)))
 
     def exercise(self, step, next_step=None):
         self.vision_key = None  # Production stops the previous vision job between skills.
@@ -108,6 +121,44 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_right_panel_in_front_sector_fails_live_and_recorded_door_checks(self):
+        robot = OnlineReplay()
+        panel = (1.75, -10.8)
+        self.assertTrue(robot.watch_sector(panel, 'front'))
+        robot.now = 5.
+        def pair(a,b):
+            robot.images = [SimpleNamespace(stamp=i+1, point=panel, heading=h)
+                            for i,h in enumerate((a,b))]
+            return robot.match(lambda p: robot.watch_sector(p, 'front'), outward=0.)
+        self.assertIsNone(pair(-math.pi/2, -math.pi/2))
+        self.assertIsNone(pair(None, None))
+        self.assertIsNone(pair(math.radians(47), math.radians(40)))
+        self.assertIsNotNone(pair(.03, .01))
+        robot.observed_targets = [(Feature('door', (6.9,0.), 0.), ''),
+                                  (Feature('door', panel, -math.pi/2), '')]
+        robot.exercise({'do':'seek','target':'door','side':'front'}, 'approach')
+        self.assertEqual(robot.feature.point, (6.9,0.))
+        self.assertEqual(robot.feature.requested_heading, 0.)
+
+    def test_same_bank_is_not_two_banks_and_axis_rotates_with_lane(self):
+        robot = OnlineReplay()
+        robot.now = 10.
+        robot.images = [SimpleNamespace(stamp=i, point=p) for i,p in enumerate(
+            [(-1.,2.), (-1.05,2.1), (-1.2,2.2), (1.,2.1), (1.,-2.)])]
+        self.assertEqual(set(robot.confirmed_banks((0.,0.), math.pi/2)), {1})
+        robot.images.append(SimpleNamespace(stamp=7.,point=(1.05,2.05)))
+        self.assertEqual(set(robot.confirmed_banks((0.,0.), math.pi/2)), {1,-1})
+
+    def test_single_sided_outer_road_cannot_be_the_last_crop_row(self):
+        robot = self.crop_and_door_robot()
+        robot.pose = (0.,7.2,math.pi/2)
+        robot.course = math.pi/2
+        robot.feature = Feature('branch', (0.,6.21), robot.course)
+        with self.assertRaises(SearchExhausted):
+            robot.exercise({'do':'seek','target':'row','search_axis':'front','order':'last'})
+        self.assertTrue(any('不计入作物行' in msg for msg,_ in robot.events))
+        self.assertFalse(any('现场确认 row' in msg for msg,_ in robot.events))
+
     def test_exit_revisits_matching_patrol_hint_and_confirms_with_fresh_frames(self):
         robot = OnlineReplay()
         robot.truth[:] = robot.grid[:] = 0
@@ -349,22 +400,14 @@ class OnlineRouteReplayTest(unittest.TestCase):
             next(move)
         self.assertTrue(finished.exception.value)
 
-    def crop_and_door_robot(self, door=(0.,11.), normal=None):
+    def crop_and_door_robot(self, door=(0.,11.), normal=math.pi/2):
         class SceneReplay(OnlineReplay):
             def camera(self):
-                if self.vision_key and self.vision_key[0] == 'crop':
-                    plants = [(x,y) for x in (-4.7,-3.,-1.2,1.2,3.,4.7)
-                              for y in (-7.65,-4.65,-1.55,1.55,4.65,7.65)]
-                    visible = [p for p in plants if abs(wrap(math.atan2(
-                        p[1]-self.pose[1], p[0]-self.pose[0])-self.pose[2])) < math.pi/6]
-                    if visible:
-                        self.crop_point = min(visible, key=lambda p: math.dist(self.here, p))
                 if self.vision_key and self.vision_key[0] == 'door':
                     self.crop_point = door
                 super().camera()
-                if self.vision_key and self.vision_key[0] == 'door' and self.images:
-                    self.images[-1].heading = normal
         robot = SceneReplay()
+        robot.door_normal = normal
         robot.speed_limit = 1.
         return robot
 
@@ -385,9 +428,11 @@ class OnlineRouteReplayTest(unittest.TestCase):
             robot.exercise(step, route[i+1]['do'] if i+1<len(route) else None)
             if step.get('target')=='row':
                 gates.append(robot.feature.point)
-        self.assertLess(math.dist(gates[0],(-6.,9.7)),.45)
-        self.assertLess(math.dist(gates[1],(6.,-9.7)),.45)
-        self.assertTrue(any('完成死胡同巡检' in m for m,_ in robot.events))
+        self.assertLess(math.dist(gates[0],(-6.,6.21)),.45)
+        # The manifold seals the -6.21 mouth on this approach. The outer
+        # wall aisle at -9.7 is open but has plants on only one side.
+        self.assertLess(math.dist(gates[1],(6.,-3.11)),.45)
+        self.assertEqual(sum('本行已完成' in m for m,_ in robot.events), 2)
         self.assertLess(math.dist(robot.here,(5.94,0.)),.15)
 
     def test_logged_second_row_turn_keeps_outgoing_aisle(self):
@@ -427,17 +472,22 @@ class OnlineRouteReplayTest(unittest.TestCase):
                     idx = -1 if order=='last' else (len(gates)-1)//2
                     self.assertLess(math.dist(robot.here,gates[idx]), .4)
 
-    def test_logged_left_turn_last_row_then_left_door(self):
+    def test_after_second_row_only_a_plain_road_remains_then_left_door(self):
         robot = self.crop_and_door_robot()
         route = [{'do':'turn','side':'left'}, {'do':'seek','target':'row','ordinal':2},
                  {'do':'enter'}, {'do':'traverse_row'}, {'do':'seek','target':'crossroad'},
                  {'do':'turn','side':'left'},
-                 {'do':'seek','target':'row','search_axis':'front','order':'last'},
+                 {'do':'seek','target':'opening','search_axis':'front','order':'last'},
                  {'do':'enter'}, {'do':'patrol'}, {'do':'seek','target':'door','side':'left'},
                  {'do':'approach','distance':1.}]
         for i, step in enumerate(route):
             robot.exercise(step, route[i+1]['do'] if i+1 < len(route) else None)
+            if step.get('target') == 'opening':
+                self.assertAlmostEqual(robot.feature.point[1], 9.7, delta=.45)
+                self.assertIsNone(robot.feature.crop)
+                self.assertAlmostEqual(robot.last_confirmed_row.point[1], 6.21, delta=.45)
         self.assertTrue(any('实测通道结束' in msg for msg,_ in robot.events))
+        self.assertTrue(any('已巡至道路' in msg for msg,_ in robot.events))
         self.assertAlmostEqual(math.dist(robot.here,(0.,11.)), 1., delta=.10)
 
     def test_door_search_moves_on_fully_known_map(self):
@@ -532,6 +582,7 @@ class OnlineRouteReplayTest(unittest.TestCase):
                             self.crop_point = (0.,11.)
                         super().camera()
                 robot = DoorReplay()
+                robot.door_normal = math.pi/2
                 robot.speed_limit = .6
                 robot.crop_point = plant
                 robot.exercise({'do':'turn','side':side})

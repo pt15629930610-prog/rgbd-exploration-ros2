@@ -207,6 +207,7 @@ class OCCMapping(Node):
     def __init__(self):
 
         super().__init__('occ_mapping')
+        self.show_local = self.declare_parameter('show_local', True).value
         self.max_obstacle_z = self.declare_parameter('max_obstacle_z_above_camera_m', -1.0).value
 
         # -1：Unknown
@@ -386,7 +387,8 @@ class OCCMapping(Node):
     # 11. OpenCV 可视化
     # =================================================
 
-    def show_occupancy_grid(self):
+    @staticmethod
+    def render_grid(grid):
 
         image = np.zeros(
             (GRID_ROWS, GRID_COLS, 3),
@@ -394,17 +396,17 @@ class OCCMapping(Node):
         )
 
         # Unknown：深灰色
-        image[self.grid == -1] = (
+        image[grid == -1] = (
             55, 55, 55
         )
 
         # Free：浅灰色
-        image[self.grid == 0] = (
+        image[grid == 0] = (
             235, 235, 235
         )
 
         # Occupied：红色
-        image[self.grid == 100] = (
+        image[grid == 100] = (
             0, 0, 255
         )
 
@@ -508,12 +510,7 @@ class OCCMapping(Node):
             resized
         ))
 
-        cv2.imshow(
-            'RGB-D Local Occupancy Grid',
-            canvas
-        )
-
-        cv2.waitKey(1)
+        return canvas
 
     # =================================================
     # 12. 定时更新
@@ -552,9 +549,9 @@ class OCCMapping(Node):
                 )
 
         # 即使没有新点云，也持续刷新窗口
-        if self.map_ready:
-
-            self.show_occupancy_grid()
+        if self.map_ready and self.show_local:
+            cv2.imshow('RGB-D Local Occupancy Grid', self.render_grid(self.grid))
+            cv2.waitKey(1)
 
 
 # =================================================

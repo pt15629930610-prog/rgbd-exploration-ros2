@@ -162,19 +162,21 @@ def expand(item, slots):
         verb = '进入'
 
     seek = {'do': 'seek', 'target': target}
+    lane = target == 'row' or (target == 'opening' and plain_road(quote))
     if side:
         seek['side'] = side
         axial = next((value for value in sides if value in ('front', 'back')), None)
         if axial and side in ('left', 'right') and verb != '转向':
             seek['region'] = [axial, side]
+        ranked_road = lane and target == 'opening' and ('ordinal' in slots or row_orders(quote))
         if (target in ('row', 'opening') and re.search(r'半区|半边|区域', quote)
-                or target == 'row' and re.search(r'[左右](?:手边|边|侧)', quote)):
+                or (target == 'row' or ranked_road) and re.search(r'[左右](?:手边|边|侧)', quote)):
             seek['area'] = True
     if 'ordinal' in slots:
         seek['ordinal'] = slots['ordinal']
-    if target == 'row' and side in ('front', 'back') and verb != '转向':
+    if lane and side in ('front', 'back') and verb != '转向':
         seek['search_axis'] = seek.pop('side')
-    if (target == 'row' and side in ('left', 'right') and seek.get('region')
+    if (lane and side in ('left', 'right') and seek.get('region')
             and re.search(r'(?:往|向|朝)[左右](?:边|侧)?(?:走|开|行驶)?(?:遇到|碰到|找)', quote)):
         # “对面往右遇到” describes movement to the right in the far region.
         # It does not restrict the facing direction of the outgoing crop aisle.
@@ -290,8 +292,13 @@ ROW_ORDER = re.compile(
     r'(?P<first>最开始|最初|起始|头一)|(?P<last>最后|最末|末尾)|'
     r'(?P<middle>正中间|中间|居中)|(?P<other>另外|另一|另)'
 )
+ROAD = r'(?:道路行?|过道|小路|走道|通道)'
 ROW_NOUN = re.compile(r'的?(?:那|这)?(?:一|第[一1])?(?:条|排|个)?的?'
-                      r'(?:草莓|生菜|盆栽|番茄|黄瓜|香草)?(?:作物行|行作物|种植行|行间道|行)')
+                      r'(?:草莓|生菜|盆栽|番茄|黄瓜|香草)?(?:作物行|行作物|种植行|行间道|行|'+ROAD+r')')
+
+
+def plain_road(quote):
+    return bool(re.search(ROAD, quote) and not re.search(LANDMARKS['row'], quote))
 
 
 ROW_SHORT = re.compile(r'的?(?:那|这)?一?[条排](?=$|[，,。；;]|去?巡|进去|进入|穿过)')
@@ -341,6 +348,7 @@ def row_steps(item, slots, previous):
     if entered:
         context.pop()
     known_row = bool(context and context[-1].get('target') == 'row')
+    road = plain_road(quote)
     named_row = bool(re.search(LANDMARKS['row'], quote))
     if known_row and re.fullmatch(r'(?:再|然后|接着)?(?:进去|驶入|进入)(?:这条行)?', quote):
         return [] if entered else [{'do': 'enter'}]
@@ -350,7 +358,7 @@ def row_steps(item, slots, previous):
     reuse = re.search(r'这条行|这行|同一行|刚才那条行|原来的行|加巡', quote)
     requires_circuit = circuit and ('巡' not in quote or re.search(r'闭环|必须绕|务必绕', quote))
     patrol = (PATROL.search(quote) or '巡' in quote or item['动作'] == '巡检') and (
-        known_row or named_row or reuse or neighbor) and not requires_circuit
+        known_row or named_row or reuse or neighbor or road) and not requires_circuit
     if requires_circuit and known_row and not named_row and item['动作'] == '巡检':
         item = dict(item, 动作='绕行', 目标='作物行')
     if not retreat and re.search(r'走不通|遇到封堵|前方不通|遇到死胡同', quote):
@@ -364,7 +372,8 @@ def row_steps(item, slots, previous):
         times = quantity(count[1]) if count else 1
         if int(times) != times or not 1 <= times <= 20:
             return [_blocked('每次指令支持 1 至 20 次巡检')]
-        steps = expand(dict(item, 原文=quote.replace('圈', '趟'), 动作='进入', 目标='作物行'), slots)
+        steps = expand(dict(item, 原文=quote.replace('圈', '趟'), 动作='进入',
+                            目标='通道开口' if road else '作物行'), slots)
         if reuse:
             steps = [{'do': 'resume_row'}]
         if neighbor:
@@ -444,7 +453,8 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
                         verb = '巡检'
                     elif not re.search(r'进入|进去|穿过|穿越|穿行|绕|停|拍|观察', quote):
                         verb = '寻找'
-                    item = dict(item, 原文=quote, 动作=verb, 目标='作物行')
+                    item = dict(item, 原文=quote, 动作=verb,
+                                目标='通道开口' if plain_road(quote) else '作物行')
             if ('seconds' in slots and item['动作'] in ('等待', '寻找')
                     and re.search(r'去|到|靠近|门前|门口', quote)
                     and any(re.search(pattern, quote) for pattern in LANDMARKS.values())):
@@ -455,10 +465,11 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
             else:
                 steps = row_steps(item, slots, [*prior, *result])
             if orders:
+                expected_target = 'opening' if plain_road(quote) else 'row'
                 selection = next((s for s in steps if s.get('do') == 'seek'
-                                  and s.get('target') == 'row'), None)
+                                  and s.get('target') == expected_target), None)
                 if selection is None:
-                    raise ValueError('未能将相对位置绑定到作物行')
+                    raise ValueError('未能将相对位置绑定到指定行或道路')
                 selection['order'] = orders[0]
             if not steps:
                 if diagnostics is not None:

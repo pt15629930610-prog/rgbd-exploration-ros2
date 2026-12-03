@@ -14,6 +14,8 @@ from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from std_msgs.msg import String
 
+from .map_views import MapViews
+
 
 # =====================================================
 # 1. 全局地图参数
@@ -161,6 +163,8 @@ class MapAccumulator(Node):
             cv2.WINDOW_NORMAL
         )
 
+        self.views = MapViews(self)
+        cv2.setMouseCallback("Global OCC Map", self.views.click)
         cv2.resizeWindow(
             "Global OCC Map",
             850,
@@ -262,6 +266,8 @@ class MapAccumulator(Node):
                 self.warned_frame = True
 
             return
+
+        self.views.local = msg
 
         # 找到地图时间对应的里程计
         odom, dt = self.find_nearest_odom(
@@ -709,7 +715,7 @@ class MapAccumulator(Node):
 
         cv2.imshow(
             "Global OCC Map",
-            canvas
+            self.views.display(canvas)
         )
 
         key = cv2.waitKey(1) & 0xFF
@@ -759,6 +765,7 @@ def main(args=None):
 
     finally:
 
+        node.views.close()
         cv2.destroyAllWindows()
 
         node.destroy_node()

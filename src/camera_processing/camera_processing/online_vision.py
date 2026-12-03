@@ -234,6 +234,7 @@ def analyze_frame(server, kind, label, stamp, pose, rgb, depth, fx, cx):
         face = locate_door_face(px, depth, fx, cx, pose)
         if face is not None:
             result.point, result.heading = face
+            result.detail += f'；门板实测法向 {math.degrees(result.heading):+.1f}°'
     else:
         result.point = locate_visible(px, depth, fx, cx, pose)
     result.detail += '；深度几何未确认' if result.point is None else f'；实测位置 {result.point}'

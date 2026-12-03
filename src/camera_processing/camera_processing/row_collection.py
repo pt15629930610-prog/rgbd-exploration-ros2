@@ -1,7 +1,7 @@
 """Ground quantifiers in operator words before sending row missions to the robot."""
 import re
 
-from .online_language import CONDITION, NUMBER, measurements, quantity
+from .online_language import CONDITION, NUMBER, measurements, plain_road, quantity
 
 
 def integer(word, maximum):
@@ -12,7 +12,7 @@ def integer(word, maximum):
 
 
 def row_filter(q):
-    seek = {'target': 'row'}
+    seek = {'target': 'opening' if plain_road(q) else 'row'}
     sides = [side for char, side in [('左','left'),('右','right')] if char in q]
     if len(sides)>1:
         raise ValueError('需要分开指定左右区域')

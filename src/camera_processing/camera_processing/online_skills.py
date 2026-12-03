@@ -1,7 +1,7 @@
 """Observation-driven driving skills. All distances and bearings are measured in odom."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from .frontier_planner import astar, clear_segment, inside, observation_path
@@ -95,6 +95,14 @@ class Feature:
     crop: tuple | None = None
     approach_yaw: float | None = None
     row_exit: tuple | None = None
+    requested_heading: float | None = None
+
+
+def faces_direction(heading, requested):
+    # Adjacent walls can share a bearing from an off-centre entrance. Compare
+    # the measured outward normal with the entrance axes, never the camera yaw.
+    return requested is None or (heading is not None and
+                                 abs(wrap(heading-requested)) < math.pi/4)
 
 
 def crossed_threshold(portal, previous, current):
@@ -959,21 +967,22 @@ class MotionSkills:
         for i in reversed(range(1, len(images))):
             e = images[i]
             if (self.now-e.stamp > 12. or not accepts(e.point)
-                    or outward is not None and (e.heading is None or math.cos(e.heading-outward) < .5)):
+                    or not faces_direction(e.heading, outward)):
                 continue
             for old in list(images)[:i]:
                 if (old.stamp < e.stamp and e.stamp-old.stamp < 12. and accepts(old.point)
+                        and faces_direction(old.heading, outward)
                         and math.dist(old.point, e.point) < .55
                         and (e.heading is None or old.heading is not None
                              and abs(wrap(e.heading-old.heading)) < .30)):
                     return e
         return None
 
-    def row_bank_match(self, gate, yaw):
+    def confirmed_banks(self, gate, yaw, images=None):
         # The referent is a planted bank. The clearest individual plant can change
         # between frames, especially when looking obliquely along the same bank.
-        recent = []
-        for e in self.images:
+        recent, banks = [], {}
+        for e in self.images if images is None else images:
             if e.point is None or not 0 <= self.now-e.stamp < 12.:
                 continue
             along, lateral = components(gate, e.point, yaw)
@@ -982,34 +991,43 @@ class MotionSkills:
             for stamp, x, y in recent:
                 if (stamp < e.stamp and y*lateral > 0 and
                         abs(y-lateral) <= .35 and abs(x-along) <= 1.25):
-                    return e
+                    banks.setdefault(1 if lateral > 0 else -1, e)
+                    break
             recent.append((e.stamp, along, lateral))
-        return None
+        return banks
 
-    def confirm_row(self, gate, yaw, label, face=None):
+    def confirm_row(self, gate, yaw, label, face=None, banks=None):
         face = yaw if face is None else face
-        if not (yield from self.observe_heading(face)):
+        # A crop name qualifies at least one bank. The other may be a different
+        # species. Only carry confirmed sides across views of this same gate.
+        if banks is None:
+            banks = {}
+        try:
+            for query in ([label, ''] if label and not banks else ['']):
+                self.vision_start('crop', query)
+                for side in (0, 1, -1):
+                    if side in banks or (not side and banks):
+                        continue
+                    if not (yield from self.observe_heading(face+side*.55)):
+                        continue
+                    start, initial = self.now, self.responses
+                    while True:
+                        for sign, evidence in self.confirmed_banks(gate, yaw).items():
+                            banks.setdefault(sign, evidence.point)
+                        if len(banks) == 2:
+                            self.note(f'双侧作物已确认，行口 {gate}，左侧 {banks[1]}，右侧 {banks[-1]}')
+                            return next(iter(banks.values()))
+                        if (side in banks or (not side and banks) or self.now-start >= 15.
+                                or self.responses-initial >= 4):
+                            break
+                        yield
+                    if query and banks:
+                        break
+                if query and not banks:
+                    return None
             return None
-        self.vision_start('crop', label)
-        def nearby(p):
-            along, lateral = components(gate, p, yaw)
-            return .05 < along < 4.8 and .35 < abs(lateral) < 2.1
-
-        # Look at both shoulders; foliage beside the near edge can be outside the central frame.
-        for angle in (0., .34, -.34):
-            if not (yield from self.observe_heading(face+angle)):
-                continue
-            start, initial = self.now, self.responses
-            while self.now-start < 15. and self.responses-initial < 4:
-                match = self.match(nearby)
-                if match is None and not label:
-                    match = self.row_bank_match(gate, yaw)
-                if match:
-                    self.vision_key = None
-                    return match.point
-                yield
-        self.vision_key = None
-        return None
+        finally:
+            self.vision_key = None
 
     def seek_junction(self, step, seen=None, row_exit=None, branch=None):
         memory = dict(counted=[], ordered=[], origin=None)
@@ -1040,10 +1058,12 @@ class MotionSkills:
         order = step.get('order')
         rank_all = order in ('last', 'middle')
         reference = None
-        if order == 'other':
+        if order == 'other' and target == 'opening':
+            reference = getattr(self, 'last_opening', None)
+        elif order == 'other':
             reference = getattr(self, 'last_confirmed_row', None) or getattr(self, 'last_row', None)
         if order == 'other' and reference is None:
-            raise Unmet('“另一条”需要一条已确认的作物行作为参照')
+            raise Unmet('“另一条”需要一条已确认的同类通道作为参照')
         side = step.get('side')
         region = step.get('region', [])
         area = side and (target == 'crossroad' or step.get('area'))
@@ -1058,7 +1078,7 @@ class MotionSkills:
             yaw = reference.approach_yaw
         # "Far right, last row" requires reaching the far cross-aisle
         # before counting along it. Keep this phase across manual handoffs.
-        two_axes = (target == 'row' and rank_all and area and len(region)==2
+        two_axes = (target in ('row', 'opening') and rank_all and area and len(region)==2
                     and region[1]==side and branch is None)
         if memory.get('on_cross_aisle'):
             yaw = self.direction(side)
@@ -1081,6 +1101,8 @@ class MotionSkills:
             self.row_reobserve = target == 'row'
             at_exit = row_exit is not None and math.dist(self.here, row_exit) <= .45
             fresh = memory.pop('fresh',False)
+            if fresh:
+                manual_images = tuple(self.images)
             flanks = None
             if (target=='row' and behind<=.40 and not fresh and not at_exit and not getattr(self,'manual_gates',[])
                     and self.view.clearance(self.here,yaw)<1.65
@@ -1205,13 +1227,13 @@ class MotionSkills:
                             choose_view = not (yield from self.drive_path(gate_path))
                         verified_lane = False
                         for angle in directions:
+                            evidence = {}
                             if fresh:
-                                match = self.row_bank_match(j.point,angle) if not step.get('label') else self.match(
-                                    lambda p: .05 < components(j.point,p,angle)[0] < 4.8 and
-                                    .35 < abs(components(j.point,p,angle)[1]) < 2.1)
+                                banks = self.confirmed_banks(j.point, angle, manual_images)
+                                evidence.update((sign, e.point) for sign, e in banks.items())
                                 side_name = 'left' if wrap(angle-yaw)>0 else 'right'
-                                if match and side_name in j.crop_sides:
-                                    crop = match.point
+                                if len(banks) == 2 and side_name in j.crop_sides:
+                                    crop = next(iter(banks.values())).point
                                     break
                             face = angle
                             if choose_view or not (yield from self.observe_heading(face)):
@@ -1236,7 +1258,7 @@ class MotionSkills:
                                 if not (rank_all and self.view.clearance(j.point, angle, 2.) >= 1.8):
                                     continue
                             verified_lane = True
-                            crop = yield from self.confirm_row(j.point, angle, step.get('label', ''),face)
+                            crop = yield from self.confirm_row(j.point, angle, step.get('label', ''),face,evidence)
                             if not crop:
                                 for _,station,face in self.view.row_views(self.here,self.pose[2],j.point,angle)[:3]:
                                     if math.dist(station,self.here)<.25:
@@ -1244,7 +1266,7 @@ class MotionSkills:
                                     self.note(f'选择观察位 {station}，观测行口 {j.point}，拍摄朝向 {math.degrees(face):.0f}°')
                                     if not (yield from self.drive_path(self.view.path_to(self.here,station))):
                                         continue
-                                    crop = yield from self.confirm_row(j.point,angle,step.get('label',''),face)
+                                    crop = yield from self.confirm_row(j.point,angle,step.get('label',''),face,evidence)
                                     if crop:
                                         yield from self.travel(j.point)
                                         break
@@ -1253,14 +1275,9 @@ class MotionSkills:
                         if crop is None:
                             if not verified_lane:
                                 continue
-                            if step.get('label'):
-                                excluded.append(j.point)
-                                self.note(f'此行口未核实指定作物 {step["label"]}，继续寻找')
-                                continue
-                            yield from self.request_help('疑似行口作物未确认，请换一个观测角度')
-                            crop = yield from self.confirm_row(j.point, angle, '')
-                            if crop is None:
-                                continue
+                            excluded.append(j.point)
+                            self.note(f'通道 {j.point} 未确认两侧作物或指定品种，不计入作物行，继续寻找')
+                            continue
                 counted.append(j.point)
                 self.note(f'现场确认 {target} 第 {len(counted)} 处，位于 {j.point}')
                 found = Feature(target, j.point, angle, crop, approach_yaw=yaw)
@@ -1272,6 +1289,8 @@ class MotionSkills:
                     self.feature = found
                     if target == 'row':
                         self.last_confirmed_row = found
+                    elif target == 'opening':
+                        self.last_opening = found
                     return
                 if target == 'row' and math.dist(self.here,j.point) > .25:
                     yield from self.travel(j.point)
@@ -1343,7 +1362,11 @@ class MotionSkills:
                 selected = ordered_rows[index]
                 self.note(f'实测通道结束，共确认 {len(ordered_rows)} 个行口；返回第 {index+1} 处 {selected.point}')
                 yield from self.travel(selected.point)
-                self.feature = self.last_confirmed_row = selected
+                self.feature = selected
+                if target == 'row':
+                    self.last_confirmed_row = selected
+                elif target == 'opening':
+                    self.last_opening = selected
                 return
             if order == 'other' and not branch and not reversed_search and not (search_axis or region or side):
                 yield from self.travel(origin)
@@ -1547,15 +1570,17 @@ class MotionSkills:
                 abs(wrap(bearing(self.entrance, p)-direction)) < math.radians(55))
             return in_sector and self.in_region(p, region) and all(math.dist(p, q) > .9 for q in counted)
 
+        outward = (self.direction(side) if side else direction) if kind in ('exit','door') else None
+
         def verified():
-            return self.match(accepts, outward=direction if kind == 'exit' else None)
+            return self.match(accepts, outward=outward)
 
         def pending_gate():
             if kind != 'exit' or not self.images:
                 return None
             cue = self.images[-1]
             if (self.now-cue.stamp > 3. or not accepts(cue.point)
-                    or direction is not None and math.cos(cue.heading-direction) < .5):
+                    or not faces_direction(cue.heading, outward)):
                 return None
             if any(self.now-t < 10. and math.dist(cue.point, p) < .8 for t, p in settled):
                 return None
@@ -1567,7 +1592,7 @@ class MotionSkills:
 
         def panel_hint():
             if kind == 'exit':
-                return self.match(new_panel, self.panels, outward=direction)
+                return self.match(new_panel, self.panels, outward=outward)
             return None
 
         # Revisit the camera pose, never the potentially occupied object cell.
@@ -1577,8 +1602,7 @@ class MotionSkills:
             for hint in getattr(self,'patrol_hints',[]):
                 if hint.key != (kind,step.get('label','')) or not accepts(hint.point):
                     continue
-                if (kind=='exit' and direction is not None and hint.heading is not None
-                        and math.cos(hint.heading-direction)<.5):
+                if not faces_direction(hint.heading, outward):
                     continue
                 path = self.view.path_to(self.here,hint.station)
                 if path:
@@ -1609,7 +1633,7 @@ class MotionSkills:
                 counted.append(m.point)
                 if len(counted) >= step.get('ordinal', 1):
                     self.feature = Feature(kind, m.point, m.heading if m.heading is not None
-                                           else bearing(m.pose, m.point))
+                                           else bearing(m.pose, m.point), requested_heading=outward)
                     self.note(f'两帧 RGB-D 核实 {kind}，位置 {m.point}')
                     return
             cue = pending_gate()
@@ -1706,12 +1730,32 @@ class MotionSkills:
         if f.kind == 'row':
             self.loop_trace = LoopTrace(start, f.crop)
         yield from self.travel(offset(f.point, f.heading, .9), straight=True)
+        self.entered = f
         if f.kind == 'row':
-            self.entered = f
             self.last_confirmed_row = f
             if getattr(self, 'last_row', None) is not f:
                 self.last_row = f
                 self.row_laps = 0
+
+    def patrol_road(self, road):
+        # No plant to wind around. Return from the next measured junction or cap.
+        yaw = road.heading
+        tracker = JunctionTracker()
+        while True:
+            limited = self.view.clearance(self.here, yaw) < .65
+            junctions = yield from self.probe(yaw, tracker, force=limited)
+            end = next((j for j in junctions if j.branches & {'left', 'right'}
+                        and components(road.point, j.point, yaw)[0] > 1.5), None)
+            if end:
+                yield from self.travel(end.point)
+                break
+            if limited and self.view.observed_dead_end(self.here, yaw, banks=False):
+                break
+            if not (yield from self.drive_path(self.view.advance(self.here, yaw, .72))):
+                raise Unmet('道路前方暂时不通，未确认下一个路口或尽头')
+        yield from self.travel(road.point)
+        self.entered = None
+        self.note(f'已巡至道路下一路口或尽头并返回 {road.point}')
 
     def shoulder_seen(self, yaw):
         # Unknown or out-of-map cells cannot establish that the junction ended.
@@ -1917,11 +1961,13 @@ class MotionSkills:
                                 and math.dist(self.here, j.point) <= 1.5):
                             features.append(Feature(target, j.point, approach))
                 elif not fired and target != 'crossroad':
+                    outward = (self.direction(rule['side']) if target in ('door','exit')
+                               and rule.get('side') else None)
                     e = self.match(lambda p: self.watch_sector(p, rule.get('side')) and
-                                   all(math.dist(p, old) > .9 for old in counted))
-                    if e is not None:
+                                   all(math.dist(p, old) > .9 for old in counted), outward=outward)
+                    if e is not None and (target not in ('door','exit') or e.heading is not None):
                         features.append(Feature(target, e.point, e.heading if e.heading is not None
-                                                else bearing(e.pose, e.point)))
+                                                else bearing(e.pose, e.point), requested_heading=outward))
                 for feature in features:
                     if (not self.watch_sector(feature.point, rule.get('side'))
                             or any(math.dist(feature.point, p) < .9 for p in counted)):
@@ -1994,7 +2040,7 @@ class MotionSkills:
                 self.note(f'先复核刚到达的行末横道 {row_exit} 是否四向连通')
                 yield from self.seek_junction(step, row_exit=row_exit)
             elif kind in ('crossroad', 'opening', 'row'):
-                if branch is not None and kind == 'row':
+                if branch is not None and kind in ('row', 'opening'):
                     self.note(f'沿刚驶入的支路按经过顺序计数，路口 {branch.point}，入口方位约束 {step.get("search_axis")}')
                     yield from self.seek_junction(step, branch=branch)
                 else:
@@ -2006,10 +2052,12 @@ class MotionSkills:
                 # The approach skill still rechecks it from its requested stopping pose.
                 if (kind in ('door', 'crop') and next_step == 'approach'
                         and step.get('ordinal', 1) == 1 and not step.get('region')):
+                    outward = self.direction(step['side']) if kind == 'door' and step.get('side') else None
                     for feature, label in reversed(getattr(self, 'observed_targets', [])):
                         if (feature.kind == kind and label == step.get('label', '')
+                                and faces_direction(feature.heading, outward)
                                 and self.watch_sector(feature.point, step.get('side'))):
-                            self.feature = feature
+                            self.feature = replace(feature, requested_heading=outward)
                             self.note(f'采用途中实测的 {kind} 位置 {feature.point}')
                             return
                 yield from self.seek_visual(step, kind)
@@ -2059,13 +2107,16 @@ class MotionSkills:
         elif op == 'loop':
             yield from self.loop()
         elif op == 'patrol':
-            row = self.need(('row',))
+            row = self.need(('row', 'opening'))
             count = step.get('count', 1)
             if step.get('total'):
                 count = max(0, count-getattr(self, 'row_laps', 0))
             for _ in range(count):
                 if self.entered is not row:
                     yield from self.enter()
+                if row.kind == 'opening':
+                    yield from self.patrol_road(row)
+                    continue
                 yield from self.loop(patrol=True)
                 self.row_laps = getattr(self, 'row_laps', 0)+1
                 self.note(f'本行已完成 {self.row_laps} 趟巡检')
@@ -2077,7 +2128,7 @@ class MotionSkills:
                 self.vision_start('exit')
                 start = self.now
                 while self.now-start < 22.:
-                    e = self.match(lambda p: math.dist(p, door.point) < 2.0)
+                    e = self.match(lambda p: math.dist(p, door.point) < 2.0, outward=door.requested_heading)
                     if e is not None:
                         self.feature = Feature('exit', e.point, e.heading)
                         break
@@ -2115,14 +2166,14 @@ class MotionSkills:
                 self.vision_start(f.kind, step.get('label', ''))
                 start = self.now
                 while self.now-start < 22.:
-                    e = self.match(lambda p: math.dist(p, f.point) < .65)
+                    e = self.match(lambda p: math.dist(p, f.point) < .65, outward=f.requested_heading)
                     if e is not None:
                         break
                     yield
                 else:
                     raise Unmet('到达估计停车点后，新的 RGB-D 帧尚未复核同一目标')
                 yaw = e.heading if e.heading is not None else bearing(self.here, e.point)
-                self.feature = f = Feature(f.kind, e.point, yaw)
+                self.feature = f = Feature(f.kind, e.point, yaw, requested_heading=f.requested_heading)
                 gap, lateral = components(self.here, f.point, yaw)
                 if abs(gap-distance) <= (.10 if near_door else .22) and abs(lateral) <= .25:
                     self.note(f'停车复核通过，实测距离 {gap:.2f} m，横向偏差 {lateral:.2f} m')

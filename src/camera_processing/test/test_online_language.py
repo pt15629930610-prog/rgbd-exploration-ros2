@@ -11,6 +11,21 @@ def compile_items(text, *items):
 
 
 class LanguageTests(unittest.TestCase):
+    def test_plain_lane_does_not_inherit_a_crop_requirement_from_model(self):
+        for noun, target in [('作物行','row'), ('行作物','row'), ('道路行','opening'),
+                             ('道路','opening'), ('过道','opening'), ('通道','opening')]:
+            with self.subTest(noun=noun):
+                text = '到最后一条'+noun+'巡一圈'
+                plan = compile_items(text, {'原文':text, '动作':'巡检', '目标':'作物行'})
+                self.assertEqual(plan, [{'do':'seek','order':'last','target':target},
+                                        {'do':'enter'}, {'do':'patrol'}])
+        text = '进入第二条道路行'
+        self.assertEqual(compile_items(text, {'原文':text,'动作':'进入','目标':'作物行'}),
+                         [{'do':'seek','target':'opening','ordinal':2}, {'do':'enter'}])
+        text = '去对面最后一条道路行'
+        self.assertEqual(compile_items(text, {'原文':text,'动作':'寻找','目标':'作物行'}),
+                         [{'do':'seek','target':'opening','order':'last','search_axis':'front'}])
+
     def test_retry_preserves_row_order_when_model_invents_a_direction(self):
         text = '先左拐，到最后一条作物行巡一圈，然后从右门出去'
         def answer(server,prompt,quote,schema,tokens):

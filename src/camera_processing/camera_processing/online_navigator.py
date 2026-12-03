@@ -45,7 +45,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.phase = 'idle'
         self.program = self.pending = self.entrance = None
         self.feature = self.entered = self.loop_trace = self.portal = None
-        self.last_confirmed_row = self.last_row = None
+        self.last_opening = self.last_confirmed_row = self.last_row = None
         self.row_laps = 0
         self.vision_key = None
         self.responses = 0
@@ -99,7 +99,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         if stamp < self.stamps['odom']-.5:
             self.stop()
             self.route_history = RouteHistory()
-            self.entrance = self.feature = self.last_confirmed_row = self.last_row = None
+            self.entrance = self.feature = self.last_opening = self.last_confirmed_row = self.last_row = None
             self.entered = self.loop_trace = None
             if hasattr(self, 'approach_track'):
                 self.approach_track.clear()
@@ -116,7 +116,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         if previous is not None and math.dist(previous[:2], self.here) > .65:
             self.stop()
             self.route_history = RouteHistory()
-            self.feature = self.last_confirmed_row = self.last_row = None
+            self.feature = self.last_opening = self.last_confirmed_row = self.last_row = None
             self.approach_track.clear()
             self.note('位姿出现跳变，任务已停止，先核对定位', 'Stopped: odometry jumped.')
             return
@@ -228,7 +228,7 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 self.command()
                 self.clear_path()
                 self.vision_key = self.portal = self.feature = self.entered = self.loop_trace = None
-                self.last_confirmed_row = self.last_row = None
+                self.last_opening = self.last_confirmed_row = self.last_row = None
                 self.clearance_recovery = self.clearance_hold = None
                 resume_at = self.next_independent
                 reason = f'第 {i+1} 步 {step} 未完成：{exc}'
@@ -479,6 +479,10 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 return
             if evidence.point is not None:
                 self.images.append(evidence)
+                if kind == 'door' and evidence.heading is not None and self.entrance is not None:
+                    delta = evidence.heading - self.entrance[2]
+                    relative = math.degrees(math.atan2(math.sin(delta), math.cos(delta)))
+                    evidence.detail += f'，相对入口航向 {relative:+.1f}°'
             elif evidence.panel is not None:
                 point, normal = evidence.panel
                 self.panels.append(replace(evidence, point=point, heading=normal, jpeg=b''))

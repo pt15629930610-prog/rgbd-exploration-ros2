@@ -4,7 +4,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, GroupAction, OpaqueFunction
-from launch.conditions import IfCondition, LaunchConfigurationEquals, LaunchConfigurationNotEquals, UnlessCondition
+from launch.conditions import IfCondition, LaunchConfigurationEquals, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 
@@ -13,7 +13,7 @@ def launch_occupancy_maps(context, pose_feedback):
     world = LaunchConfiguration('world').perform(context)
     sizes = {'two_rooms.sdf': [12., 12.], 'four_doors.sdf': [16., 24.],
              'greenhouse_routes.sdf': [16., 28.]}
-    local = {'use_sim_time': True}
+    local = {'use_sim_time': True, 'show_local': False}
     if world == 'greenhouse_routes.sdf':
         local['max_obstacle_z_above_camera_m'] = .27  # 1.05 m from the floor; camera is at .78 m.
     return [Node(
@@ -61,7 +61,6 @@ def generate_launch_description():
     rgb_bridge = Node(
         package='ros_gz_bridge', executable='parameter_bridge',
         arguments=['/rgbd_camera/image@sensor_msgs/msg/Image[ignition.msgs.Image'],
-        condition=LaunchConfigurationNotEquals('world', 'two_rooms.sdf'),
         output='screen',
     )
     occupancy = OpaqueFunction(function=launch_occupancy_maps, args=[pose_feedback])
