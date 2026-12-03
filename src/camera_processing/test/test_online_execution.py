@@ -1,15 +1,33 @@
 """Exercise the ROS control tick independently of simulator and network timing."""
 
 import unittest
+import time
 from unittest.mock import Mock
 
 import numpy as np
 from camera_processing.online_navigator import OnlineNavigator
 from camera_processing.online_skills import PatrolHint, RouteHistory, SkipTask, Unmet
 from camera_processing.online_vision import Evidence
+from test_recovery_nodes import logged_corner
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_down_arrow_releases_front_margin_but_brakes_for_rear_obstacle(self):
+        node = logged_corner()
+        node.speed_limit = 1.
+        node.resolution = .05
+        node.search_heading = node.last_manual_block = None
+        node.manual_key = 'down'
+        node.note = Mock()
+        node.clearance_image = Mock()
+        node.command = Mock()
+        node.last_manual_log = 0.
+        for obstacle,expected in [(0,-.06),(100,0.)]:
+            node.view.grid[node.view.cell((6.10,9.76))] = obstacle
+            node.key_start = node.key_time = time.monotonic()
+            OnlineNavigator.manual_tick(node)
+            node.command.assert_called_with(expected,0.)
+
     def test_patrol_glances_at_future_exit_without_interrupting_motion(self):
         node = self.robot()
         node.patrol_hints = []

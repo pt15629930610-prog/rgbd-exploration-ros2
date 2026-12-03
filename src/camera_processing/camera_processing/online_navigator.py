@@ -373,6 +373,8 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 if (self.local_translation_clear(hop) and self.view.straight_clear(self.here,self.pose[2],hop)
                         and not (sign > 0 and self.forward_blocked)):
                     linear = sign*speed
+                elif sign < 0 and self.can_reverse_out(-.12):
+                    linear = -min(speed,.06)
                 else:
                     for d in np.linspace(0.,hop,max(1,math.ceil(abs(hop)/self.resolution))+1):
                         point = self.here[0]+d*math.cos(self.pose[2]), self.here[1]+d*math.sin(self.pose[2])

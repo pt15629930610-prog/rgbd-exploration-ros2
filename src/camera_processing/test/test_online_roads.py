@@ -29,6 +29,16 @@ def crossing(at, *, right=True, blocked=False, blind_right=False, yaw=0.):
 
 
 class OnlineRoadTest(unittest.TestCase):
+    def test_corner_checks_outgoing_footprint_before_entry(self):
+        grid = np.zeros((100,100),np.int8)
+        path = [(40,c) for c in range(25,45)]+[(r,44) for r in range(41,57)]
+        road = RoadView(grid,grid==0,(0.,0.),RES)
+        self.assertIsNone(road.blocked_bend(path,5,1.))
+        grid[48,49] = 100
+        road = RoadView(grid,grid==0,(0.,0.),RES)
+        self.assertIsNotNone(road.blocked_bend(path,5,1.))
+        self.assertIsNone(road.blocked_bend(path[:14],5,1.))
+
     def test_recovery_footprint_requires_known_free_corners(self):
         grid = np.zeros((80,80), np.int8)
         road = RoadView(grid, grid == 0, (-2.,-2.), RES)

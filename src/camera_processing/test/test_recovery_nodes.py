@@ -2,6 +2,9 @@ import math
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
+
+from camera_processing.online_roads import RoadView
 from camera_processing.online_skills import MotionSkills, RouteHistory, Unmet
 
 
@@ -61,7 +64,74 @@ class ReturnDrive(MotionSkills):
         raise AssertionError('Recovery did not terminate')
 
 
+def logged_corner():
+    """December 2 pose and blocked cell; assume the synthetic rear corridor is observed."""
+    robot = MotionSkills()
+    robot.pose = (6.5074560244,9.7722128671,.0858103721)
+    robot.now = 7.
+    robot.stamps = {'local':7.,'global':7.}
+    grid = np.zeros((560,320),np.int8)
+    grid[469,298] = 100
+    robot.walk = grid == 0
+    robot.view = RoadView(grid,robot.walk,(-8.,-14.),.05)
+    robot.xy = robot.view.xy
+    robot.cell = lambda: robot.view.cell(robot.here)
+    robot.local_hits = (np.array([]),np.array([]),.05)
+    robot.approach_track = [(6.00,9.79),(6.16,9.78),(6.319142,9.776804),(6.412,9.774),robot.here]
+    return robot
+
+
 class RecoveryTests(unittest.TestCase):
+    def test_logged_front_cell_allows_only_retreat_on_measured_ground(self):
+        robot = logged_corner()
+        self.assertFalse(robot.view.straight_clear(robot.here,robot.pose[2],-.12))
+        self.assertTrue(robot.can_reverse_out(-.12))
+        for value in (-1,100):
+            robot.view.grid[robot.view.cell((6.10,9.76))] = value
+            self.assertFalse(robot.can_reverse_out(-.12))
+        robot.view.grid[robot.view.cell((6.10,9.76))] = 0
+        robot.local_hits = np.array([-.36]),np.array([0.]),.05
+        self.assertFalse(robot.can_reverse_out(-.12))
+        robot.local_hits = np.array([]),np.array([]),.05
+        robot.approach_track = [robot.here]
+        self.assertFalse(robot.can_reverse_out(-.12))
+
+    def test_reverse_does_not_ignore_an_occupied_physical_corner(self):
+        robot = logged_corner()
+        robot.view.grid[robot.view.cell((6.80,9.57))] = 100
+        self.assertFalse(robot.can_reverse_out(-.12))
+
+    def test_auto_retrace_issues_reverse_at_the_logged_pose(self):
+        robot = logged_corner()
+        robot.speed_limit = 1.
+        robot.note = lambda *_: None
+        commands = []
+        robot.command = lambda *v: commands.append(v)
+        robot.forward_blocked = False
+        motion = robot.retrace_to_room(list(robot.approach_track),.65)
+        next(motion)
+        self.assertEqual(commands[-1],(-.06,))
+        for _ in range(120):
+            v,*rest = commands[-1]
+            w = rest[0] if rest else 0.
+            x,y,a = robot.pose
+            robot.pose = (x+.1*v*math.cos(a),y+.1*v*math.sin(a),a+.1*w)
+            robot.now += .1
+            robot.remember_position()
+            try:
+                next(motion)
+            except StopIteration as result:
+                self.assertTrue(result.value)
+                self.assertGreaterEqual(robot.view.clearance_map[robot.cell()],.65)
+                return
+        self.fail('未能沿车迹退回宽处')
+
+    def test_fast_tracking_checks_its_stopping_distance(self):
+        robot = logged_corner()
+        robot.pose = (5.85,9.46,0.)
+        self.assertIsNotNone(robot.arc_blocker(1.,0.,tracking=True))
+        self.assertIsNone(robot.arc_blocker(.12,0.,tracking=True))
+
     def test_midpoint_is_on_measured_bend(self):
         history = RouteHistory()
         for point in [(0,0),(1,0),(1,1)]:

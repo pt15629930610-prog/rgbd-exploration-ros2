@@ -94,6 +94,26 @@ class RoadView:
         return all(self.footprint_clear(point, heading+a, known=True, margin=margin)
                    for a in np.linspace(0., turn, 2+int(abs(turn)/.10)))
 
+    def blocked_bend(self, path, index, horizon):
+        """Check approach, pivot and first outgoing chassis length before committing."""
+        span = max(2, round(.30/self.resolution))
+        stop = min(len(path)-1,index+math.ceil(horizon/self.resolution))
+        for i in range(max(1,index),stop+1):
+            if i == len(path)-1 or self.clearance_map[path[i]] > .85:
+                continue
+            before = self.xy(path[max(0,i-span)])
+            point = self.xy(path[i])
+            after = self.xy(path[min(len(path)-1,i+span)])
+            incoming = math.atan2(point[1]-before[1],point[0]-before[0])
+            outgoing = math.atan2(after[1]-point[1],after[0]-point[0])
+            if abs(math.remainder(outgoing-incoming,2*math.pi)) < .65:
+                continue
+            if not (self.straight_clear(point,incoming,-math.dist(before,point))
+                    and self.turn_clear(point,incoming,outgoing)
+                    and self.straight_clear(point,outgoing,math.dist(point,after))):
+                return point
+        return None
+
     def observation_paths(self, here, heading, face, tried):
         """Nearby transit goals. Require a safe arrival turn, not target visibility."""
         candidates = []
@@ -115,7 +135,7 @@ class RoadView:
                 candidates.append((cost,path))
         return [path for _,path in sorted(candidates)]
 
-    def footprint_blocker(self, point, yaw, *, known, sweep=0., margin=.045):
+    def footprint_blocker(self, point, yaw, *, known, sweep=0., margin=.045, receding_front=False):
         # SDF wheel envelope: 0.34 x 0.275 m half-extents. Pad for cell
         # quantization, sampling between poses and small tracking errors.
         pad = self.resolution*.71 + margin
@@ -127,14 +147,22 @@ class RoadView:
         x = self.origin[0]+(cols[None, :]+.5)*self.resolution-point[0]
         y = self.origin[1]+(rows[:, None]+.5)*self.resolution-point[1]
         co, si = math.cos(yaw), math.sin(yaw)
-        body = (abs(co*x+si*y) <= length) & (abs(co*y-si*x) <= width)
+        along = co*x+si*y
+        body = (abs(along) <= length) & (abs(co*y-si*x) <= width)
         rr, cc = np.nonzero(body)
+        longitudinal = along[rr,cc] if receding_front else None
         rr, cc = rows[rr], cols[cc]
         if rr.min()<0 or cc.min()<0 or rr.max()>=self.grid.shape[0] or cc.max()>=self.grid.shape[1]:
             k = np.flatnonzero((rr<0)|(cc<0)|(rr>=self.grid.shape[0])|(cc>=self.grid.shape[1]))[0]
             return '车身轮廓超出全局地图', (rr[k],cc[k])
         cells = self.grid[rr, cc]
-        bad = np.flatnonzero(cells != 0 if known else cells >= 50)
+        blocked = cells != 0 if known else cells >= 50
+        if receding_front:
+            # The sweep centre is halfway through a straight reverse. Only
+            # occupied cells strictly beyond the original physical nose (with
+            # cell-quantization padding) get farther away throughout the move.
+            blocked &= ~((cells >= 50) & (longitudinal > .5*sweep+.34+.71*self.resolution))
+        bad = np.flatnonzero(blocked)
         if bad.size:
             k = bad[0]
             return ('全局未知格' if cells[k]<0 else '全局占据格'), (rr[k],cc[k])
@@ -173,9 +201,10 @@ class RoadView:
                 ranked.append((score,station,face))
         return sorted(ranked, key=lambda item:item[0],reverse=True)
 
-    def straight_clear(self, point, yaw, distance, *, margin=.045):
+    def straight_clear(self, point, yaw, distance, *, margin=.045, release_front=False):
         middle = offset(point,yaw,distance*.5)
-        return self.footprint_blocker(middle,yaw,known=True,sweep=abs(distance),margin=margin) is None
+        return self.footprint_blocker(middle,yaw,known=True,sweep=abs(distance),margin=margin,
+                                      receding_front=release_front and distance < 0.) is None
 
     def observed_dead_end(self, point, yaw, *, banks=True):
         """Require a measured cap across the chassis and banks on both sides."""

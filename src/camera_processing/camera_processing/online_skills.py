@@ -166,6 +166,8 @@ class MotionSkills:
         if self.vision_key and self.vision_key[0] == 'exit' and abs(error) >= .5:
             if clearance < .46 + .10*abs(error):
                 return True
+        if not self.skid_turn_clear(error):
+            return True
         if clearance > .62:
             return False
         # Include chassis drift during a significant rotation.
@@ -226,7 +228,7 @@ class MotionSkills:
         cell = self.cell()
         margin = getattr(self, 'slow_turn_clearance', .48)
         if (not inside(self.walk,cell) or self.view.clearance_map[cell] < margin
-                or getattr(self, 'turn_blocked', False)):
+                or getattr(self, 'turn_blocked', False) or not self.skid_turn_clear(error)):
             return False
         hits = getattr(self, 'local_hits', None)
         if hits is not None:
@@ -236,6 +238,37 @@ class MotionSkills:
         n = max(1, math.ceil(abs(error)/.09))
         return all(self.view.footprint_clear(self.here,self.pose[2]+error*i/n,known=True)
                    for i in range(n+1))
+
+    def skid_turn_clear(self, angle):
+        """Allow longitudinal drift during a skid-steer pivot in either direction."""
+        hits = getattr(self,'local_hits',None)
+        drift = .24*math.sin(abs(angle)/2.)
+        pad = .045+.71*self.view.resolution
+        radius = math.hypot(.34+pad,.275+pad)+drift+.71*self.view.resolution
+        if (self.view.clearance_map[self.cell()] > radius
+                and getattr(self,'local_obstacle_distance',math.inf) > radius):
+            return True
+        n = max(1,math.ceil(abs(angle)/.10))
+        for i in range(n+1):
+            delta = angle*i/n
+            # Bound the off-centre pivot: integrate ±0.12 m of drift per radian.
+            dx,dy = .12*math.sin(delta), .12*(1.-math.cos(delta))
+            c,s = math.cos(self.pose[2]),math.sin(self.pose[2])
+            for sign in (-1,1):
+                center = (self.here[0]+sign*(c*dx-s*dy), self.here[1]+sign*(s*dx+c*dy))
+                cell = self.view.cell(center)
+                if (not inside(self.walk,cell) or self.view.clearance_map[cell]<.42+.71*self.view.resolution
+                        or not self.view.footprint_clear(center,self.pose[2]+delta,known=False)):
+                    return False
+                if hits is not None:
+                    x,y,res = hits
+                    x,y = x-sign*dx,y-sign*dy
+                    co,si = math.cos(delta),math.sin(delta)
+                    pad = .045+.71*res
+                    if (((abs(co*x+si*y)<=.34+pad) & (abs(co*y-si*x)<=.275+pad)) |
+                            (x*x+y*y < (.42+.71*res)**2)).any():
+                        return False
+        return True
 
     def retrace_to_room(self, history, margin, *, goal=None):
         """Follow the recent driven polyline in short verified steps, including bends."""
@@ -259,6 +292,7 @@ class MotionSkills:
             self.note(f'直线换位未成功，沿近期车迹分段找宽处，可检查 {len(points)} 段')
         for target in points:
             start = self.now
+            announced_release = False
             while math.dist(self.here,target) > .075:
                 distance = math.dist(self.here,target)
                 error = wrap(bearing(self.here,target)-self.pose[2])
@@ -285,6 +319,14 @@ class MotionSkills:
                     reason = '全局移动包络含有占据、未知或越界栅格'
                 else:
                     reason = None
+                if (reason and sign < 0 and abs(error) < .30 and self.now-start < 10.
+                        and self.can_reverse_out(hop)):
+                    if not announced_release:
+                        self.note('车头余量受限，已复核身后车迹和车身轮廓，低速直退')
+                        announced_release = True
+                    self.command(-min(.06,self.speed_limit))
+                    yield
+                    continue
                 if reason:
                     self.command()
                     self.note(f'分段车迹恢复中止：{reason}，位姿 {self.pose}，'
@@ -310,6 +352,28 @@ class MotionSkills:
         pad = margin+.71*resolution
         return not ((x >= min(0., distance)-.34-pad) & (x <= max(0., distance)+.34+pad)
                     & (abs(y) <= .275+pad)).any()
+
+    def can_reverse_out(self, distance):
+        """Release only the front safety margin, along a measured straight retreat."""
+        hits = getattr(self,'local_hits',None)
+        if hits is None or not -.15 <= distance < 0.:
+            return False
+        last = self.here
+        for point in reversed(getattr(self,'approach_track',())):
+            along,lateral = components(self.here,point,self.pose[2])
+            if math.dist(last,point) > .18 or abs(lateral) > .06 or along > .18:
+                return False
+            if along <= distance:
+                break
+            last = point
+        else:
+            return False
+        if not self.view.straight_clear(self.here,self.pose[2],distance,release_front=True):
+            return False
+        x,y,res = hits
+        hard = .34+.71*res
+        return not ((x >= distance-hard-.045) & (x <= hard)
+                    & (abs(y) <= .275+.71*res+.045)).any()
 
     def aim(self, yaw, *, required=True, stop=None):
         self.clear_path()
@@ -443,6 +507,7 @@ class MotionSkills:
         index, last_progress = 0, self.now
         revision = getattr(self, 'motion_revision', 0)
         tight_sites = []
+        rejected = []
         best = math.inf
         while math.dist(self.here, goal) > tolerance:
             if stop and stop():
@@ -458,8 +523,33 @@ class MotionSkills:
                 revision = self.motion_revision
             if self.now-last_progress > 16.:
                 break
-            exit_search = self.vision_key is not None and self.vision_key[0] == 'exit'
             self.remember_position()
+            # Check upcoming turns before the steering lookahead crosses them.
+            # Re-check from the nearest path cell; index can already be .34 m ahead.
+            nearest = min(range(max(0,index-12),min(len(path),index+12)),
+                          key=lambda j: math.dist(self.here,self.xy(path[j])))
+            horizon = .55 + .2*self.speed_limit + self.speed_limit**2/1.2
+            bend = self.view.blocked_bend(path,nearest,horizon)
+            if bend is not None:
+                self.command()
+                self.note(f'入弯预判：{bend} 的进弯、转向或出弯空间不足，当前位置 {self.here}')
+                if len(rejected) >= 4 or any(math.dist(bend,p)<.12 for p in rejected):
+                    break
+                rejected.append(bend)
+                alternative = self.view.replan_after_turn(self.here,goal,rejected)
+                if not alternative or alternative == path:
+                    # A known safe station is preferable to repeatedly probing
+                    # the same corner. Let the calling skill pick a new approach.
+                    if self.view.clearance_map[start] < .65:
+                        yield from self.retrace_to_room(list(self.approach_track),.65)
+                    break
+                self.note('已在进弯前重选路线')
+                path = alternative
+                self.set_path(path)
+                index = 0
+                yield
+                continue
+            exit_search = self.vision_key is not None and self.vision_key[0] == 'exit'
             targets = []
             for i in range(max(0, index-4), min(len(path), index+24)):
                 p = self.xy(path[i])
@@ -478,7 +568,7 @@ class MotionSkills:
             error = wrap(bearing(self.here, point)-self.pose[2])
             if .15 < abs(error) <= 1.05 and self.view.clearance_map[start] < .85:
                 curve = self.local_curve(point)
-                if curve is not None:
+                if curve is not None and not self.arc_blocker(*curve,tracking=True):
                     self.command(*curve)
                     yield
                     continue
@@ -495,6 +585,8 @@ class MotionSkills:
                 continue
             angular = max(-.46, min(.46, 1.55*error))
             if abs(error) > .15:
+                if self.arc_blocker(0.,angular,tracking=True):
+                    break
                 self.command(angular=angular)
             elif self.forward_blocked:
                 break
@@ -502,7 +594,15 @@ class MotionSkills:
                 cap = self.speed_limit
                 if exit_search and self.view.clearance_map[start] < .85:
                     cap = min(cap, .12)
-                self.command(min(cap, .62*dist), angular)
+                speed = min(cap,.62*dist)
+                blocked = self.arc_blocker(speed,angular,tracking=True)
+                if blocked and speed > .12:
+                    speed = .12
+                    blocked = self.arc_blocker(speed,angular,tracking=True)
+                if blocked:
+                    self.note(f'提前制动：{blocked}，位姿 {self.pose}，重新选择通路')
+                    break
+                self.command(speed, angular)
             yield
         self.command()
         self.clear_path()
@@ -614,20 +714,42 @@ class MotionSkills:
             self.footprint_motion = False
         return reached
 
-    def arc_blocker(self, speed, angular):
+    def arc_blocker(self, speed, angular, *, tracking=False):
         """Check the moving rectangle in both occupancy grids up to the braking horizon."""
         hits = getattr(self,'local_hits',None)
-        for dt in (0., .16, .32, .48):
+        horizon = .48
+        if tracking:
+            # Allow for the age of the measurement, command latency and braking
+            # at 0.6 m/s². Keep sampling finer than half a cell at maximum speed.
+            stamps = self.stamps
+            age = max(0., self.now-min(stamps.get(k,self.now) for k in ('local','global')))
+            horizon = max(horizon, age+.20+abs(speed)/1.2)
+        count = max(3,math.ceil(horizon*(abs(speed)+.5*abs(angular))/(.5*self.view.resolution)))
+        for i in range(count+1):
+            dt = i*horizon/count
             angle = angular*dt
             dx = speed*dt if abs(angular)<1e-5 else speed*math.sin(angle)/angular
             dy = 0. if abs(angular)<1e-5 else speed*(1.-math.cos(angle))/angular
             c,s = math.cos(self.pose[2]),math.sin(self.pose[2])
             center = self.here[0]+c*dx-s*dy,self.here[1]+s*dx+c*dy
-            blocker = self.view.footprint_blocker(center,self.pose[2]+angle,known=True,margin=.025)
+            known = True
+            if tracking:
+                cell = self.view.cell(center)
+                if not inside(self.walk,cell) or self.view.grid[cell] != 0:
+                    return '制动范围超出已知道路'
+                clearance = self.view.clearance_map[cell]
+                if clearance < .42+.71*self.view.resolution:
+                    return '预测会触发全局净空制动'
+                # Only the slow open-corridor probe may keep the sensor's
+                # existing side blind spot. A known centreline is still required.
+                known = clearance < .85 or abs(speed) > .12
+            blocker = self.view.footprint_blocker(center,self.pose[2]+angle,known=known,margin=.045 if tracking else .025)
             if blocker:
                 return f'{blocker[0]} {self.xy(blocker[1])}'
             if hits is not None:
                 x,y,res = hits
+                if tracking and (((x-dx)**2+(y-dy)**2) < (.42+.71*res)**2).any():
+                    return '预测会触发局部净空制动'
                 c,s = math.cos(angle),math.sin(angle)
                 pad = .025+.71*res
                 if ((abs((x-dx)*c+(y-dy)*s)<=.34+pad) &
