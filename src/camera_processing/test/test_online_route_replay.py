@@ -7,6 +7,7 @@ import unittest
 import numpy as np
 
 from camera_processing.online_roads import RoadView
+from camera_processing.online_language import compile_semantics
 from camera_processing.online_skills import Feature, MotionSkills, PatrolHint, Unmet, crossed_threshold, wrap
 from camera_processing.frontier_planner import obstacle_distance
 from camera_processing.online_vision import depth_openings
@@ -348,7 +349,7 @@ class OnlineRouteReplayTest(unittest.TestCase):
             next(move)
         self.assertTrue(finished.exception.value)
 
-    def crop_and_door_robot(self):
+    def crop_and_door_robot(self, door=(0.,11.), normal=None):
         class SceneReplay(OnlineReplay):
             def camera(self):
                 if self.vision_key and self.vision_key[0] == 'crop':
@@ -359,11 +360,35 @@ class OnlineRouteReplayTest(unittest.TestCase):
                     if visible:
                         self.crop_point = min(visible, key=lambda p: math.dist(self.here, p))
                 if self.vision_key and self.vision_key[0] == 'door':
-                    self.crop_point = (0.,11.)
+                    self.crop_point = door
                 super().camera()
+                if self.vision_key and self.vision_key[0] == 'door' and self.images:
+                    self.images[-1].heading = normal
         robot = SceneReplay()
         robot.speed_limit = 1.
         return robot
+
+    def test_two_last_rows_then_front_door_from_december_log(self):
+        items = [
+            {'原文':'以1米/秒的速度行驶','动作':'调速'},
+            {'原文':'先到左边最后一条作物行寻一圈','动作':'巡检','目标':'作物行'},
+            {'原文':'再到对面右边最后一条作物行寻一圈','动作':'巡检','目标':'作物行'},
+            {'原文':'最后停在对面门前一米处','动作':'靠近','目标':'门','方位':'前'},
+        ]
+        route = compile_semantics({'动作序列':items},'，'.join(item['原文'] for item in items))
+        self.assertEqual([step['do'] for step in route],
+                         ['speed','seek','enter','patrol','seek','enter','patrol','seek','approach'])
+        robot = self.crop_and_door_robot(door=(6.94,0.),normal=0.)
+        robot.speed_limit = route[0]['speed']
+        gates = []
+        for i,step in enumerate(route[1:],1):
+            robot.exercise(step, route[i+1]['do'] if i+1<len(route) else None)
+            if step.get('target')=='row':
+                gates.append(robot.feature.point)
+        self.assertLess(math.dist(gates[0],(-6.,9.7)),.45)
+        self.assertLess(math.dist(gates[1],(6.,-9.7)),.45)
+        self.assertTrue(any('完成死胡同巡检' in m for m,_ in robot.events))
+        self.assertLess(math.dist(robot.here,(5.94,0.)),.15)
 
     def test_logged_second_row_turn_keeps_outgoing_aisle(self):
         robot = self.crop_and_door_robot()

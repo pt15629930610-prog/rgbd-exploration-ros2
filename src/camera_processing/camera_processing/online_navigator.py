@@ -283,7 +283,9 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                   'Waiting for operator.', jpeg=self.operator_frame())
 
     def await_operator(self, reason):
-        environmental = ('未确认','未核实','没有再观测到','未能确认','无法判断最后','无安全路线')
+        # A blocked approach before the end of the aisle does not prove that
+        # the requested row is missing, even on a second operator handoff.
+        environmental = ('未确认','未核实','没有再观测到','未能确认','无安全路线')
         if getattr(self,'has_followup',False) and any(word in reason for word in environmental):
             if reason in self.failed_searches or any(s in reason for s in (
                     '直到通道尽头','没有再观测到可达','可达区域无新观察位','疑似行口作物未确认')):
@@ -376,19 +378,25 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
                 elif sign < 0 and self.can_reverse_out(-.12):
                     linear = -min(speed,.06)
                 else:
-                    for d in np.linspace(0.,hop,max(1,math.ceil(abs(hop)/self.resolution))+1):
-                        point = self.here[0]+d*math.cos(self.pose[2]), self.here[1]+d*math.sin(self.pose[2])
-                        blocker = self.view.footprint_blocker(point,self.pose[2],known=True)
-                        if blocker:
+                    for reach,cap in ((.12,.08),(.06,.04)):
+                        probe = sign*reach
+                        blocker = self.view.footprint_blocker(offset(self.here,self.pose[2],probe/2),
+                            self.pose[2],known=True,sweep=reach,probe_from=self.pose)
+                        if blocker is None and self.local_translation_clear(probe) and not (
+                                sign > 0 and self.forward_blocked):
+                            linear = sign*min(speed,cap)
                             break
-                    blocker = blocker or self.local_blocker(hop)
+                    if not linear:
+                        blocker = blocker or self.local_blocker(probe)
             elif key in ('left','right'):
                 angle = .22 if key == 'left' else -.22
-                if self.slow_turn_clear(angle):
+                if self.slow_turn_clear(angle,probe=True):
                     angular = angle
+                elif self.slow_turn_clear(angle*.5,probe=True):
+                    angular = angle*.5
                 else:
-                    for a in np.linspace(0.,angle,1+math.ceil(abs(angle)/.09)):
-                        blocker = self.view.footprint_blocker(self.here,self.pose[2]+a,known=True)
+                    for a in np.linspace(0.,angle*.5,3):
+                        blocker = self.view.footprint_blocker(self.here,self.pose[2]+a,known=True,probe_from=self.pose)
                         if blocker:
                             break
                     if not blocker:
@@ -398,6 +406,10 @@ class OnlineNavigator(MotionSkills, FrontierExplorer):
         self.command(linear, angular)
         if blocker and (key,blocker) != self.last_manual_block:
             reason,cell = blocker
+            if (key != 'up' and reason == '全局未知格' and not self.forward_blocked
+                    and self.local_translation_clear(.12)
+                    and self.view.straight_clear(self.here,self.pose[2],.12,probe_from=self.pose)):
+                reason += '；前方已核实可短移，按 ↑ 挪出盲区后再转向'
             self.note(f'人工 {key} 已制动：{reason}'+(f'，栅格 {cell}' if cell else ''),
                       jpeg=self.clearance_image(cell))
         self.last_manual_block = (key,blocker) if blocker else None

@@ -412,7 +412,11 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
         try:
             # “行作物” is a spoken inversion of “作物行”. Keep the original span for audit.
             quote = quote.replace('行作物', '作物行')
+            # Spoken homophone in row patrols. Do not rewrite “寻找” or an explicit loop.
             item = dict(item, 原文=item['原文'].replace('行作物','作物行'))
+            if re.search(LANDMARKS['row'],quote) and item['动作'] not in ('询问','未支持'):
+                quote = re.sub(r'寻(?=('+NUMBER+r')(圈|趟|遍))','巡',quote)
+                item = dict(item, 原文=quote)
             if re.fullmatch(r'(?:先|再|然后|接着)?(?:直走|直行|往前直走|向前直行)', quote):
                 item = {'原文': quote, '动作':'行驶'}
             elif re.search(r'巡检|巡查|巡视', quote) and re.search(LANDMARKS['row'], quote) and not CONDITION.search(quote):

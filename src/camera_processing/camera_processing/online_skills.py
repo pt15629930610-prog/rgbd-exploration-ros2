@@ -224,7 +224,7 @@ class MotionSkills:
             history = list(self.approach_track)
         return (yield from self.retrace_to_room(history, minimums[-1]))
 
-    def slow_turn_clear(self, error):
+    def slow_turn_clear(self, error, *, probe=False):
         cell = self.cell()
         margin = getattr(self, 'slow_turn_clearance', .48)
         if (not inside(self.walk,cell) or self.view.clearance_map[cell] < margin
@@ -236,7 +236,8 @@ class MotionSkills:
             if ((x*x+y*y) < (margin+.71*res)**2).any():
                 return False
         n = max(1, math.ceil(abs(error)/.09))
-        return all(self.view.footprint_clear(self.here,self.pose[2]+error*i/n,known=True)
+        return all(self.view.footprint_blocker(self.here,self.pose[2]+error*i/n,known=True,
+                                              probe_from=self.pose if probe else None) is None
                    for i in range(n+1))
 
     def skid_turn_clear(self, angle):
@@ -368,7 +369,7 @@ class MotionSkills:
             last = point
         else:
             return False
-        if not self.view.straight_clear(self.here,self.pose[2],distance,release_front=True):
+        if not self.view.straight_clear(self.here,self.pose[2],distance,release_front=True,probe_from=self.pose):
             return False
         x,y,res = hits
         hard = .34+.71*res
@@ -402,7 +403,7 @@ class MotionSkills:
                 continue
             error = wrap(yaw-self.pose[2])
             tight = self.tight_turn(error)
-            if tight and self.slow_turn_clear(error):
+            if tight and self.slow_turn_clear(error,probe=True):
                 if not slow:
                     self.note('保守转向余量不足，已核实转动包络空闲，低速转向并逐帧复核')
                     start = self.now
@@ -740,10 +741,12 @@ class MotionSkills:
                 clearance = self.view.clearance_map[cell]
                 if clearance < .42+.71*self.view.resolution:
                     return '预测会触发全局净空制动'
-                # Only the slow open-corridor probe may keep the sensor's
-                # existing side blind spot. A known centreline is still required.
+                # Existing open-corridor behaviour for ordinary motion. Near
+                # obstacles slow probing verifies the newly swept chassis.
                 known = clearance < .85 or abs(speed) > .12
-            blocker = self.view.footprint_blocker(center,self.pose[2]+angle,known=known,margin=.045 if tracking else .025)
+            probe = self.pose if tracking and known and abs(speed)<=.12 else None
+            blocker = self.view.footprint_blocker(center,self.pose[2]+angle,known=known,
+                                                  margin=.045 if tracking else .025,probe_from=probe)
             if blocker:
                 return f'{blocker[0]} {self.xy(blocker[1])}'
             if hits is not None:
@@ -1053,6 +1056,12 @@ class MotionSkills:
             yaw = branch.heading
         elif reference and reference.approach_yaw is not None and not (search_axis or side or region):
             yaw = reference.approach_yaw
+        # "Far right, last row" requires reaching the far cross-aisle
+        # before counting along it. Keep this phase across manual handoffs.
+        two_axes = (target == 'row' and rank_all and area and len(region)==2
+                    and region[1]==side and branch is None)
+        if memory.get('on_cross_aisle'):
+            yaw = self.direction(side)
         self.course = yaw
         if memory['origin'] is None:
             memory['origin'] = branch.point if branch is not None else self.here
@@ -1134,6 +1143,12 @@ class MotionSkills:
                             counted and components(counted[-1], j.point, yaw)[0] < .9):
                         continue
                 if area and components(self.entrance, j.point, yaw)[0] < .4:
+                    continue
+                if two_axes and not memory.get('on_cross_aisle'):
+                    previous = memory.get('cross_aisle')
+                    if (next(self.branches(j,yaw,side),None) is not None
+                            and (previous is None or components(previous,j.point,yaw)[0] > 0.)):
+                        memory['cross_aisle'] = j.point
                     continue
                 crop = None
                 angle = yaw
@@ -1277,8 +1292,47 @@ class MotionSkills:
             if rank_all:
                 yield from self.look(yaw)
                 if not self.view.observed_dead_end(self.here, yaw, banks=False):
-                    yield from self.request_help('当前无法继续沿通道前进，尚未观测到尽头，无法判断最后或中间的行口')
+                    if all(math.dist(self.here,p)>.55 for p in scan_sites):
+                        scan_sites.append(self.here)
+                        self.note('尚未看到通道尽头，先补看通道两侧并刷新占据图，保留行口计数')
+                        for delta in (.65,-.65):
+                            yield from self.observe_heading(yaw+delta)
+                        yield from self.look(yaw)
+                        continue
+                    # Take a short observed prefix, then count again on the
+                    # original axis. Do not follow a frontier into another row.
+                    moved = False
+                    for _ in range(4):
+                        frontier = self.view.frontier_path(self.here,direction=yaw,visited=visited)
+                        if not frontier:
+                            break
+                        visited.append(self.xy(frontier[-1]))
+                        prefix = []
+                        for cell in frontier:
+                            along,lateral = components(origin,self.xy(cell),yaw)
+                            if along < -.35 or abs(lateral)>.75 or math.dist(self.here,self.xy(cell))>.55:
+                                break
+                            prefix.append(cell)
+                        if len(prefix)<4 or math.dist(self.here,self.xy(prefix[-1]))<.22:
+                            continue
+                        self.note(f'沿已探明地面前往探索边界方向 {self.xy(prefix[-1])}，继续确认行口')
+                        if (yield from self.drive_path(prefix)):
+                            moved = True
+                            break
+                    if moved:
+                        continue
+                    yield from self.request_help('补看和探索后仍未观测到通道尽头，无法判断最后或中间的行口；换位后按 R 继续搜索')
                     continue
+                if two_axes and not memory.get('on_cross_aisle'):
+                    gate = memory.get('cross_aisle')
+                    if gate is None:
+                        yield from self.request_help('尚未核实目标区域方向的横道，请换位复核')
+                        continue
+                    yield from self.travel(gate)
+                    memory['origin'] = gate
+                    memory['on_cross_aisle'] = True
+                    self.note(f'到达实测横道 {gate}，沿入口参考方向 {side} 搜索目标区域行口')
+                    return (yield from self._seek_junction(step,seen,row_exit,branch,memory))
                 if not ordered_rows:
                     if seen is None and hasattr(self, 'await_operator'):
                         yield from self.request_help('直到通道尽头仍未确认符合条件的行口')

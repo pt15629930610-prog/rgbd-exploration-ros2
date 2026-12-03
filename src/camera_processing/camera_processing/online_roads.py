@@ -135,7 +135,8 @@ class RoadView:
                 candidates.append((cost,path))
         return [path for _,path in sorted(candidates)]
 
-    def footprint_blocker(self, point, yaw, *, known, sweep=0., margin=.045, receding_front=False):
+    def footprint_blocker(self, point, yaw, *, known, sweep=0., margin=.045, receding_front=False,
+                          probe_from=None):
         # SDF wheel envelope: 0.34 x 0.275 m half-extents. Pad for cell
         # quantization, sampling between poses and small tracking errors.
         pad = self.resolution*.71 + margin
@@ -150,6 +151,17 @@ class RoadView:
         along = co*x+si*y
         body = (abs(along) <= length) & (abs(co*y-si*x) <= width)
         rr, cc = np.nonzero(body)
+        if probe_from is not None:
+            # Unknown floor is evidence against *new* wheel travel. The larger
+            # tracking margin remains mandatory for all occupied cells.
+            ax,ay,heading = probe_from
+            u,v = x[0,cc]+point[0]-ax, y[rr,0]+point[1]-ay
+            c,s = math.cos(heading),math.sin(heading)
+            half_length = .34+.71*self.resolution
+            half_width = .275+.71*self.resolution
+            under_now = (abs(c*u+s*v)<=half_length) & (abs(c*v-s*u)<=half_width)
+            enters = ((abs(along[rr,cc])<=half_length+sweep*.5)
+                      & (abs(co*y[rr,0]-si*x[0,cc])<=half_width))
         longitudinal = along[rr,cc] if receding_front else None
         rr, cc = rows[rr], cols[cc]
         if rr.min()<0 or cc.min()<0 or rr.max()>=self.grid.shape[0] or cc.max()>=self.grid.shape[1]:
@@ -157,6 +169,8 @@ class RoadView:
             return '车身轮廓超出全局地图', (rr[k],cc[k])
         cells = self.grid[rr, cc]
         blocked = cells != 0 if known else cells >= 50
+        if probe_from is not None:
+            blocked = (cells >= 50) | ((cells != 0) & enters & ~under_now)
         if receding_front:
             # The sweep centre is halfway through a straight reverse. Only
             # occupied cells strictly beyond the original physical nose (with
@@ -201,10 +215,10 @@ class RoadView:
                 ranked.append((score,station,face))
         return sorted(ranked, key=lambda item:item[0],reverse=True)
 
-    def straight_clear(self, point, yaw, distance, *, margin=.045, release_front=False):
+    def straight_clear(self, point, yaw, distance, *, margin=.045, release_front=False, probe_from=None):
         middle = offset(point,yaw,distance*.5)
         return self.footprint_blocker(middle,yaw,known=True,sweep=abs(distance),margin=margin,
-                                      receding_front=release_front and distance < 0.) is None
+                                      receding_front=release_front and distance < 0.,probe_from=probe_from) is None
 
     def observed_dead_end(self, point, yaw, *, banks=True):
         """Require a measured cap across the chassis and banks on both sides."""

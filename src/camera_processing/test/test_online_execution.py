@@ -12,6 +12,48 @@ from test_recovery_nodes import logged_corner
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_unseen_aisle_end_is_not_a_skip_after_handoff(self):
+        node = self.robot()
+        node.has_followup = True
+        node.failed_searches = set()
+        reason = '补看和探索后仍未观测到通道尽头，无法判断最后或中间的行口；换位后按 R 继续搜索'
+        for _ in range(2):
+            list(OnlineNavigator.await_operator(node,reason))
+        self.assertEqual(node.offer_control.call_count,2)
+
+    def test_startup_shadow_allows_exploration_and_manual_keys(self):
+        node = logged_corner()
+        node.pose = (-6.019405,.143648,1.625551)
+        node.view.grid[274,33] = -1
+        node.view.grid[node.view.cell((-5.35,.15))] = 100
+        node.approach_track = []
+        node.resolution = .05
+        node.speed_limit = 1.
+        node.forward_blocked = False
+        node.search_heading = node.last_manual_block = None
+        node.note = Mock()
+        node.clearance_image = Mock()
+        node.command = Mock()
+        node.last_manual_log = 0.
+        self.assertIsNotNone(node.arc_blocker(.4,0.,tracking=True))
+        self.assertIsNone(node.arc_blocker(.12,0.,tracking=True))
+        for key,expected in [('up',(.08,0.)),('down',(-.08,0.)),('right',(0.,-.22)),('left',(0.,.22))]:
+            node.manual_key = key
+            node.key_time = node.key_start = time.monotonic()
+            OnlineNavigator.manual_tick(node)
+            node.command.assert_called_with(*expected)
+        node.view.grid[274,33] = 100
+        self.assertIsNotNone(node.arc_blocker(.12,0.,tracking=True))
+        node.view.grid[274,33] = -1
+        node.view.grid[274,34] = -1
+        node.manual_key = 'down'
+        node.key_time = node.key_start = time.monotonic()
+        OnlineNavigator.manual_tick(node)
+        node.command.assert_called_with(0.,0.)
+        self.assertTrue(any('按 ↑' in call.args[0] for call in node.note.call_args_list))
+        node.view.grid[node.view.cell((-6.,.55))] = -1
+        self.assertIsNotNone(node.arc_blocker(.12,0.,tracking=True))
+
     def test_down_arrow_releases_front_margin_but_brakes_for_rear_obstacle(self):
         node = logged_corner()
         node.speed_limit = 1.
