@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import math
 
 from .frontier_planner import astar, clear_segment, inside, observation_path
-from .online_roads import JunctionTracker
+from .online_roads import ARM_YAWS, CROSSING_ARMS, CrossingMemory, Junction, JunctionTracker
 
 
 def wrap(angle):
@@ -518,6 +518,7 @@ class MotionSkills:
         tight_sites = []
         rejected = []
         best = math.inf
+        motion_sample = None
         while math.dist(self.here, goal) > tolerance:
             if stop and stop():
                 self.command()
@@ -556,6 +557,7 @@ class MotionSkills:
                 path = alternative
                 self.set_path(path)
                 index = 0
+                motion_sample = None
                 yield
                 continue
             exit_search = self.vision_key is not None and self.vision_key[0] == 'exit'
@@ -578,10 +580,12 @@ class MotionSkills:
             if .15 < abs(error) <= 1.05 and self.view.clearance_map[start] < .85:
                 curve = self.local_curve(point)
                 if curve is not None and not self.arc_blocker(*curve,tracking=True):
+                    motion_sample = None
                     self.command(*curve)
                     yield
                     continue
             if self.tight_turn(error):
+                motion_sample = None
                 if self.slow_turn_clear(error):
                     if (yield from self.aim(bearing(self.here, point), required=False, stop=stop)):
                         continue
@@ -594,6 +598,7 @@ class MotionSkills:
                 continue
             angular = max(-.46, min(.46, 1.55*error))
             if abs(error) > .15:
+                motion_sample = None
                 if self.arc_blocker(0.,angular,tracking=True):
                     break
                 self.command(angular=angular)
@@ -601,6 +606,8 @@ class MotionSkills:
                 break
             else:
                 cap = self.speed_limit
+                if getattr(self, 'crossing_slow', False):
+                    cap = min(cap, .25)
                 if exit_search and self.view.clearance_map[start] < .85:
                     cap = min(cap, .12)
                 speed = min(cap,.62*dist)
@@ -611,6 +618,25 @@ class MotionSkills:
                 if blocked:
                     self.note(f'提前制动：{blocked}，位姿 {self.pose}，重新选择通路')
                     break
+                if abs(angular) < .16:
+                    # Compare only uninterrupted near-straight commands with
+                    # odometry. Turns, manual handoffs and long pauses reset it.
+                    if (motion_sample is None or self.now-motion_sample[3] > .6
+                            or motion_sample[4] != revision
+                            or abs(wrap(self.pose[2]-motion_sample[0][2])) > .18):
+                        motion_sample = (self.pose, 0., speed, self.now, revision)
+                    origin, expected, previous_speed, last, _ = motion_sample
+                    expected += previous_speed*max(0.,self.now-last)
+                    motion_sample = (origin, expected, speed, self.now, revision)
+                    if expected >= .35:
+                        forward, lateral = components(origin,self.here,origin[2])
+                        if forward < .15*expected or abs(lateral) > max(.23,forward*.75):
+                            self.note(f'运动复核：指令前进 {expected:.2f} m，实测前进 {forward:.2f} m，'
+                                      f'侧移 {lateral:.2f} m，制动并重新规划')
+                            break
+                        motion_sample = None
+                else:
+                    motion_sample = None
                 self.command(speed, angular)
             yield
         self.command()
@@ -1089,6 +1115,12 @@ class MotionSkills:
         ordinal = step.get('ordinal', 1)
         counted, excluded, visited = memory['counted'], [], []
         ordered_rows = memory['ordered']
+        crossings = memory.setdefault('crossings', CrossingMemory()) if target == 'crossroad' else None
+        def eligible_crossing(point):
+            at_row_exit = row_exit is not None and math.dist(row_exit,point) <= .45
+            return (self.in_region(point,region) and
+                    (at_row_exit or components(origin,point,yaw)[0] >= .55)
+                    and (not area or components(self.entrance,point,yaw)[0] >= .4))
         failed_bypasses = set()
         attempted_gaps, checked_views, scan_sites = [], [], []
         gap_checks, attempted_flanks, retreats = [], [], []
@@ -1147,6 +1179,11 @@ class MotionSkills:
                     candidates.sort(key=lambda j: components(origin,j.point,yaw)[0])
                 behind = .40
             hints = getattr(self, 'manual_gates', [])
+            if crossings is not None:
+                crossings.observe(candidates,self.here,yaw,self.stamps['global'])
+                reviewed = yield from self.review_crossing(crossings,counted,accepts=eligible_crossing)
+                if reviewed:
+                    candidates = [Junction(reviewed.point,CROSSING_ARMS,frozenset()), *candidates]
             if hints:
                 candidates = sorted([*hints, *candidates], key=lambda j: components(origin, j.point, yaw)[0])
                 hints.clear()
@@ -1434,6 +1471,15 @@ class MotionSkills:
                             failed_bypasses.clear()
                             continue
             reason = f'沿途已确认 {len(counted)}/{ordinal} 处 {target}，没有再观测到可达的指定路口'
+            if crossings is not None:
+                reviewed = yield from self.review_crossing(crossings,counted,final=True,accepts=eligible_crossing)
+                if reviewed:
+                    counted.append(reviewed.point)
+                    if len(counted) == ordinal:
+                        yield from self.travel(reviewed.point)
+                        self.feature = reviewed
+                        return
+                    continue
             if seen is not None or not hasattr(self, 'await_operator'):
                 raise SearchExhausted(reason)
             yield from self.request_help(reason)
@@ -1919,6 +1965,91 @@ class MotionSkills:
         return (math.dist(self.entrance[:2], point) > .45 and
                 abs(wrap(bearing(self.entrance, point)-self.direction(side))) < math.radians(55))
 
+    def review_crossing(self, memory, counted, *, final=False, accepts=None):
+        candidates = []
+        for c in memory.candidates:
+            if (accepts and not accepts(c.point)) or any(math.dist(c.point,p) < .9 for p in counted):
+                continue
+            score = c.score
+            if score != c.reported_score:
+                self.note(f'路口候选 {c.point}，补看优先分 {score}/100，'
+                          f'累计开口 {sorted(c.branches)}，跨帧支持={c.repeated}')
+                c.reported_score = score
+            along, _ = components(self.here,c.point,c.axis)
+            passed = along < -.18
+            if score < 35 or (len(c.visits) >= (2 if passed or final else 1)):
+                continue
+            if score < 50 and not (passed or final):
+                continue
+            distance = math.dist(self.here,c.point)
+            ahead_radius = 1.4 if score >= 70 else 1.05
+            if not final and distance > (2.2 if passed else ahead_radius):
+                continue
+            candidates.append((c, passed, distance))
+        for c, passed, distance in sorted(candidates, key=lambda item: item[2]):
+            self.command()
+            self.clear_path()
+            c.visits.append(self.here)
+            branches = self.view.crossing_at(c.point,c.axis)
+            missing = CROSSING_ARMS - branches
+            self.note(f'路口候选 {c.point}，补看优先分 {c.score}/100，'
+                      f'当前缺少 {sorted(missing)}，已驶过={passed}，复查第 {len(c.visits)} 次')
+            try:
+                if distance > 1.1:
+                    # Return to the known observation station rather than steering
+                    # into a suspected opening. Recompute path on the current map.
+                    path = self.view.path_to(self.here,c.station)
+                    if not (yield from self.drive_path(path)):
+                        continue
+                    branches = self.view.crossing_at(c.point,c.axis)
+                for arm in ('right','left','forward','back'):
+                    if arm in branches:
+                        continue
+                    yaw = c.axis + ARM_YAWS[arm]
+                    views = self.view.row_views(self.here,self.pose[2],c.point,yaw)
+                    for _, station, face in views:
+                        if len(c.visits)>1 and any(math.dist(station,p)<.28 for p in c.visits):
+                            continue
+                        if math.dist(self.here,station)>.2:
+                            if not (yield from self.drive_path(self.view.path_to(self.here,station))):
+                                continue
+                        if (yield from self.observe_heading(face)):
+                            c.visits[-1] = self.here
+                            break
+                    branches = self.view.crossing_at(c.point,c.axis)
+                    if branches == CROSSING_ARMS:
+                        break
+                if branches == CROSSING_ARMS:
+                    stamp = self.stamps['global']
+                    while self.stamps['global'] <= stamp:
+                        self.command()
+                        yield
+                    if self.view.crossing_at(c.point,c.axis) == CROSSING_ARMS:
+                        self.note(f'换位复核四向连通 {c.point}')
+                        return Feature('crossroad',c.point,c.axis)
+            finally:
+                # Invalidate paths cached by the suspended movement skill.
+                self.motion_revision = getattr(self,'motion_revision',0)+1
+            self.note(f'路口 {c.point} 复查后仍缺少 {sorted(CROSSING_ARMS-branches)}，保留候选')
+        return None
+
+    def approach_crossing_turn(self, crossing, outgoing):
+        def find_pivot():
+            return self.view.crossing_turn_point(self.here, crossing.point, crossing.heading, outgoing)
+
+        pivot = find_pivot()
+        if pivot is None:
+            yield from self.travel(crossing.point)
+            yield from self.observe_heading(outgoing)
+            pivot = find_pivot()
+        while pivot is None:
+            yield from self.request_help('已确认十字路口，但转入净空不足，请换位后复核')
+            pivot = find_pivot()
+        if math.dist(pivot, crossing.point) > .1:
+            self.note(f'路口中心转入受阻，改用实测转向点 {pivot}')
+        yield from self.travel(pivot, precise=True)
+        crossing.point = pivot
+
     def run_watched(self, step, next_step):
         host = dict(step)
         rule = host.pop('watch')
@@ -1931,8 +2062,14 @@ class MotionSkills:
         axis = self.course if host['do'] != 'advance' or not host.get('side') else self.direction(host['side'])
         stamp = -math.inf
         last_peek = None
+        memory = CrossingMemory()
+        start_point = self.here
+        def relevant(point):
+            return (self.watch_sector(point, rule.get('side')) and
+                    (host['do'] != 'traverse_row' or components(start_point,point,axis)[0] > .55))
         fired = False
         finished = None
+        interrupted = None
         if target != 'crossroad':
             self.vision_start(target, rule.get('label', ''))
         else:
@@ -1946,6 +2083,11 @@ class MotionSkills:
                     # Keep the approach axis stable during side looks. A four-way crossing
                     # has the same topology when viewed along either aisle.
                     observed = self.view.junctions(self.here, axis, horizon=1.5)
+                    memory.observe(observed,self.here,axis,stamp)
+                    self.crossing_slow = any(relevant(c.point) and c.score >= 35
+                                             and len(c.visits)<2 and math.dist(self.here,c.point)<1.6
+                                             and all(math.dist(c.point,p)>.9 for p in counted)
+                                             for c in memory.candidates)
                     confirmed = tracker.update(observed, stamp)
                     if (host['do'] == 'advance' and finished is None and abs(wrap(self.pose[2]-axis)) < .25
                             and (last_peek is None or math.dist(last_peek, self.here) > .55)
@@ -1957,9 +2099,14 @@ class MotionSkills:
                 if not fired and target == 'crossroad':
                     while self.stage_crossings:
                         j, approach = self.stage_crossings.popleft()
-                        if ({'left','right','forward','back'} <= j.branches
+                        if (CROSSING_ARMS <= j.branches and relevant(j.point)
                                 and math.dist(self.here, j.point) <= 1.5):
                             features.append(Feature(target, j.point, approach))
+                    if not features:
+                        found = yield from self.review_crossing(memory,counted,final=finished is not None,
+                                                               accepts=relevant)
+                        if found:
+                            features.append(found)
                 elif not fired and target != 'crossroad':
                     outward = (self.direction(rule['side']) if target in ('door','exit')
                                and rule.get('side') else None)
@@ -1981,6 +2128,8 @@ class MotionSkills:
                         self.vision_key = None
                         self.vision.reset()
                     if effect == 'record':
+                        if target == 'crossroad':
+                            self.crossing_slow = False
                         self.observed_targets.append((feature, rule.get('label', '')))
                         break
                     self.command()
@@ -1989,22 +2138,36 @@ class MotionSkills:
                     self.loop_trace = self.entered = None
                     self.feature = feature
                     if effect == 'turn':
-                        yield from self.travel(feature.point)
                         yield from self.run_skill({'do':'turn', 'side':rule['turn_side']}, next_step)
                     return
                 if finished is not None:
+                    if interrupted is not None:
+                        raise interrupted
                     # Give the last in-scope exposure time to finish; the car is stationary.
                     if (not fired and target != 'crossroad' and self.now < finished+5.
                             and getattr(self.vision, 'pending', None) is not None):
                         yield
                         continue
                     if not fired and effect != 'record':
-                        raise Unmet(f'运动阶段结束，途中确认 {target} {len(counted)}/{rule.get("ordinal",1)} 处')
+                        reason = f'运动阶段结束，途中确认 {target} {len(counted)}/{rule.get("ordinal",1)} 处'
+                        if target == 'crossroad' and getattr(self,'has_followup',False):
+                            raise SkipTask(reason+'，候选已复核，未执行依赖该路口的动作')
+                        raise Unmet(reason)
                     if not fired:
                         self.note(f'运动阶段结束，未记录到指定的 {target}')
                     return
                 try:
                     next(motion)
+                except SkipTask as exc:
+                    # The host exhausted its route. Give pending turn candidates
+                    # one last review. Operator skips arrive at yield, outside this block.
+                    if target != 'crossroad' or effect != 'turn' or fired or not memory.candidates:
+                        raise
+                    self.command()
+                    interrupted = exc
+                    finished = self.now
+                    self.note(f'{exc}，跳过前复查已记录的疑似路口')
+                    continue
                 except StopIteration:
                     self.command()
                     finished = self.now
@@ -2019,6 +2182,7 @@ class MotionSkills:
                 self.vision.reset()
             else:
                 self.stage_crossings = None
+                self.crossing_slow = False
 
     def run_skill(self, step, next_step):
         if 'watch' in step:
@@ -2076,6 +2240,8 @@ class MotionSkills:
                 yield from self.seek_junction({'target': 'row', 'parallel_to': previous.heading})
         elif op == 'turn':
             self.course = self.direction(step['side'])
+            if self.feature and self.feature.kind == 'crossroad':
+                yield from self.approach_crossing_turn(self.feature, self.course)
             yield from self.aim(self.course)
             if self.feature and self.feature.kind == 'crossroad' and next_step == 'seek':
                 center = self.feature.point

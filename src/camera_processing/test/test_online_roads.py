@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 from camera_processing.frontier_planner import traversable
-from camera_processing.online_roads import JunctionTracker, RoadView
+from camera_processing.online_roads import CROSSING_ARMS, CrossingMemory, Junction, JunctionTracker, RoadView
 
 
 RES = .05
@@ -29,6 +29,24 @@ def crossing(at, *, right=True, blocked=False, blind_right=False, yaw=0.):
 
 
 class OnlineRoadTest(unittest.TestCase):
+    def test_crossing_priority_merges_fresh_evidence_but_does_not_open_a_blocked_arm(self):
+        memory = CrossingMemory()
+        gate, station = (0.,0.), (-.5,0.)
+        left = Junction(gate, CROSSING_ARMS - {'right'}, frozenset())
+        right = Junction((.2,0.), CROSSING_ARMS - {'left'}, frozenset())
+        memory.observe([left], station, 0., 1.)
+        memory.observe([left], station, 0., 1.)
+        candidate, = memory.candidates
+        self.assertEqual(candidate.score, 50)
+        memory.observe([left], station, 0., 2.)
+        self.assertEqual(candidate.score, 60)
+        memory.observe([right], station, 0., 3.)
+        self.assertEqual(len(memory.candidates), 1)
+        self.assertEqual(candidate.score, 100)
+        for road in (crossing(0., right=False), crossing(0., blind_right=True)):
+            self.assertNotIn('right', road.crossing_at(candidate.point, candidate.axis))
+            self.assertIsNone(road.crossing_turn_point(station, gate, 0., -math.pi/2))
+
     def test_corner_checks_outgoing_footprint_before_entry(self):
         grid = np.zeros((100,100),np.int8)
         path = [(40,c) for c in range(25,45)]+[(r,44) for r in range(41,57)]

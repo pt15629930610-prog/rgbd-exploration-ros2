@@ -11,6 +11,21 @@ def compile_items(text, *items):
 
 
 class LanguageTests(unittest.TestCase):
+    def test_december_crossing_while_traversing_and_explicit_sequence(self):
+        host = '先穿过左边第二条作物行'
+        rule = '遇到十字路口右拐'
+        tail = '遇到对面第二条作物行去寻一圈'
+        items = [{'原文':q,'动作':v} for q,v in [(host,'穿过'),(rule,'转向'),(tail,'巡检')]]
+        text = '，'.join(i['原文'] for i in items)
+        with patch('camera_processing.online_language.ask',return_value={'动作序列':items}):
+            plan = interpret_online('unused',text)
+        self.assertEqual(plan[2],{'do':'traverse_row','watch':{
+            'target':'crossroad','effect':'turn','turn_side':'right'}})
+        self.assertEqual(plan[3]['ordinal'],2)
+        self.assertIn('watch', compile_items(host+'，'+rule,*items[:2])[-1])
+        sequential = compile_items(host+'，然后'+rule,items[0],items[1])
+        self.assertEqual([s['do'] for s in sequential[-3:]], ['traverse_row','seek','turn'])
+
     def test_plain_lane_does_not_inherit_a_crop_requirement_from_model(self):
         for noun, target in [('作物行','row'), ('行作物','row'), ('道路行','opening'),
                              ('道路','opening'), ('过道','opening'), ('通道','opening')]:

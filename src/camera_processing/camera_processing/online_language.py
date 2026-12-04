@@ -405,6 +405,7 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
     original = _compact(instruction)
     cursor = 0
     result = []
+    spans = []
     for i, item in enumerate(items):
         if (not isinstance(item, dict) or set(item) - FIELDS.keys()
                 or not isinstance(item.get('原文'), str) or item.get('动作') not in VERBS
@@ -494,6 +495,7 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
         if diagnostics is not None:
             diagnostics.append(f'{item["原文"]} → 执行 {json.dumps(steps, ensure_ascii=False)}')
         result.extend(steps)
+        spans.extend([(start, cursor)] * len(steps))
     if _significant(original[cursor:]):
         raise ValueError('模型遗漏了指令结尾：' + original[cursor:])
     if COMPOUND_ROW.search(instruction) and not CONDITION.search(instruction):
@@ -509,6 +511,31 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
             and result[1].get('do')=='seek' and result[1].get('target') in ('crossroad','opening')):
         # The search drives forward while observing. A blind initial metre could skip the junction.
         result.pop(0)
+        spans.pop(0)
+    # Bind after compiling so a model may put the trigger and turn in one
+    # span or two. Keep explicit "完成后/然后去找" stages sequential.
+    for i in reversed(range(len(result)-2)):
+        if i+2 >= len(result):
+            continue
+        host, seek, turn = result[i:i+3]
+        if (host['do'] not in ('traverse_row','patrol','loop','advance')
+                or 'if_blocked' in host or 'watch' in host
+                or seek.get('target') != 'crossroad' or seek['do'] != 'seek'
+                or turn['do'] != 'turn' or set(turn) != {'do','side'}
+                or set(seek) - {'do','target','ordinal'}):
+            continue
+        trigger = original[spans[i][1]:spans[i+2][1]].strip(' ，,。；;')
+        if (not re.fullmatch(r'(?:一?遇到|碰到|看见|看到|发现)(?:第'+NUMBER+
+                r'(?:个|处))?(?:十字路口|十字口|四岔口)[，,]*(?:时|后)?(?:就|便|立即|立刻)?'
+                r'(?:向|往)?[左右](?:转弯|拐弯|转|拐)', trigger)
+                or re.search(r'穿完|巡完|(?:之后|以后|结束|后)$', original[slice(*spans[i])])):
+            continue
+        host['watch'] = dict(target='crossroad', effect='turn', turn_side=turn['side'])
+        if 'ordinal' in seek:
+            host['watch']['ordinal'] = seek['ordinal']
+        del result[i+1:i+3], spans[i+1:i+3]
+        if diagnostics is not None:
+            diagnostics.append(f'途中事件已绑定到 {host["do"]}：{trigger}')
     return result
 
 

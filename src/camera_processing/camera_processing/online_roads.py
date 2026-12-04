@@ -1,6 +1,6 @@
 """Road observations on a growing occupancy grid. All positions are in odom metres."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 import math
 
@@ -16,6 +16,50 @@ class Junction:
     point: tuple
     branches: frozenset
     crop_sides: frozenset  # Parallel boundaries only; crop identity needs visual evidence.
+
+
+CROSSING_ARMS = frozenset(('forward', 'back', 'left', 'right'))
+ARM_YAWS = {'forward': 0., 'back': math.pi, 'left': math.pi/2, 'right': -math.pi/2}
+
+
+@dataclass
+class CrossingCandidate:
+    point: tuple
+    station: tuple
+    axis: float
+    branches: frozenset
+    stamp: float
+    repeated: bool = False
+    reported_score: int = -1
+    visits: list = field(default_factory=list)
+
+    @property
+    def score(self):
+        # Observation priority, never permission to turn.
+        lateral = len(self.branches & {'left', 'right'})
+        longitudinal = len(self.branches & {'forward', 'back'})
+        return 15*longitudinal + 20*lateral + 20*(lateral == 2) + 10*self.repeated
+
+
+class CrossingMemory:
+    def __init__(self):
+        self.candidates = []
+
+    def observe(self, junctions, station, axis, stamp):
+        for j in junctions:
+            if not j.branches & {'left', 'right'}:
+                continue
+            nearby = [c for c in self.candidates if math.dist(c.point,j.point) <= .8
+                      and math.cos(axis-c.axis) > .9]
+            if nearby:
+                c = min(nearby, key=lambda candidate: math.dist(candidate.point,j.point))
+                if stamp > c.stamp and (c.branches & j.branches & {'left','right'}):
+                    c.repeated = True
+                c.stamp = max(stamp, c.stamp)
+                c.branches |= j.branches
+            else:
+                self.candidates.append(CrossingCandidate(j.point, station, axis, j.branches, stamp))
+        del self.candidates[:-48]
 
 
 class JunctionTracker:
@@ -302,6 +346,27 @@ class RoadView:
             crops = {name for _, name, sign in group if self._paired_edges(center, yaw+sign*math.pi/2)}
             found.append(Junction(center, frozenset(branches), frozenset(crops)))
         return found
+
+    def crossing_at(self, point, axis):
+        # A post can split the left/right mouths into offset openings. Only
+        # combine mouths connected by the observed, inflated centre corridor.
+        branches = set()
+        for j in self.junctions(point, axis, horizon=.8, behind=.8):
+            branches.update(j.branches & {'left', 'right'})
+        for name in ('forward', 'back'):
+            if self.clearance(point, axis + ARM_YAWS[name], 1.25) >= 1.14:
+                branches.add(name)
+        return frozenset(branches)
+
+    def crossing_turn_point(self, here, point, axis, outgoing):
+        # Shift the pivot along the measured crossing if a post blocks the
+        # centre ray. Keep enough known floor for the first chassis length.
+        for shift in (0., .22, -.22, .44, -.44, .66, -.66):
+            pivot = offset(point, axis, shift)
+            path = self.path_to(here, pivot)
+            if path and self.turn_clear(pivot,axis,outgoing) and self.straight_clear(pivot,outgoing,.95):
+                return pivot
+        return None
 
     def probe_sides(self, point, yaw):
         """Suggest a side view when a previously observed near shoulder disappears nearby."""

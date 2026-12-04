@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from camera_processing.online_roads import RoadView
+from camera_processing.online_roads import CROSSING_ARMS, CrossingMemory, Junction, RoadView
 from camera_processing.online_language import compile_semantics
 from camera_processing.online_skills import (
     Feature, MotionSkills, PatrolHint, SearchExhausted, Unmet, crossed_threshold, wrap,
@@ -121,6 +121,44 @@ class DepthExitReplay(OnlineReplay):
 
 
 class OnlineRouteReplayTest(unittest.TestCase):
+    def test_stalled_odometry_brakes_and_returns_to_planner(self):
+        robot = OnlineReplay()
+        robot.speed_limit = .8
+        robot.grid[:] = 0
+        robot.walk[:] = True
+        robot.view = RoadView(robot.grid, robot.walk, ORIGIN, RESOLUTION)
+        motion = robot.drive_path(robot.view.path_to(robot.here, (-4.,0.)))
+        with self.assertRaises(StopIteration) as done:
+            for _ in range(20):
+                next(motion)
+                robot.now += .1  # Wheels commanded, measured pose stays put.
+        self.assertFalse(done.exception.value)
+        self.assertEqual(robot.linear, 0.)
+        self.assertTrue(any('运动复核' in msg for msg,_ in robot.events))
+
+    def test_passed_candidate_returns_to_station_before_confirming(self):
+        robot = OnlineReplay()
+        # Isolate recovery control while feeding two independently stamped maps.
+        station, gate = (-5.6,0.), (-5.,0.)
+        robot.pose = (-3.5,0.,0.)
+        memory = CrossingMemory()
+        memory.observe([Junction(gate, frozenset(('left','forward','back')), frozenset())],
+                       station, 0., 1.)
+        robot.grid[:] = 0
+        robot.walk[:] = True
+        robot.view = RoadView(robot.grid, robot.walk, ORIGIN, RESOLUTION)
+        robot.view.crossing_at = lambda *_: CROSSING_ARMS
+        review = robot.review_crossing(memory, [])
+        next(review)
+        self.assertLess(math.dist(robot.xy(robot.path[-1]),station), RESOLUTION)
+        robot.pose = (*station, 0.)
+        next(review)
+        robot.stamps['global'] += 1.
+        with self.assertRaises(StopIteration) as done:
+            next(review)
+        self.assertEqual(done.exception.value.point, gate)
+        self.assertTrue(any('已驶过=True' in msg for msg,_ in robot.events))
+
     def test_right_panel_in_front_sector_fails_live_and_recorded_door_checks(self):
         robot = OnlineReplay()
         panel = (1.75, -10.8)
@@ -349,6 +387,20 @@ class OnlineRouteReplayTest(unittest.TestCase):
                         robot.exercise(step)
                     self.assertFalse(any('途中确认' in s for s,_ in robot.events))
 
+    def test_watch_turns_past_partial_post_into_observed_right_arm(self):
+        robot = OnlineReplay()
+        robot.speed_limit = .8
+        rows,cols = np.indices(robot.truth.shape)
+        x,y = ORIGIN[0]+(cols+.5)*RESOLUTION, ORIGIN[1]+(rows+.5)*RESOLUTION
+        cross = (abs(y)<.95) | (abs(x+2.7)<1.42)
+        post = (abs(x+2.7)<.14) & (abs(y+1.1)<.18)
+        robot.truth[:] = np.where(cross & ~post, 0, 100)
+        robot.exercise({'do':'advance','distance':5.5,'watch':{
+            'target':'crossroad','effect':'turn','turn_side':'right'}}, 'seek')
+        self.assertEqual(robot.feature.kind,'branch')
+        self.assertLess(robot.here[1],-.65)
+        self.assertLess(abs(robot.here[0]+2.7),1.42)
+
     def test_reverse_along_bent_trail_to_a_distant_wide_point(self):
         from camera_processing.frontier_planner import traversable
         robot = OnlineReplay()
@@ -455,6 +507,27 @@ class OnlineRouteReplayTest(unittest.TestCase):
         robot.exercise({'do':'seek','target':'door','side':'left'})
         robot.exercise({'do':'approach','distance':1.})
         self.assertAlmostEqual(math.dist(robot.here,(0.,11.)), 1., delta=.10)
+
+    def test_december_fourth_logged_plan_reaches_requested_row_and_exits(self):
+        items = [{'原文':text, '动作':verb} for text,verb in [
+            ('以一米/秒的速度行驶','调速'), ('先穿过左边第二条作物行','穿过'),
+            ('遇到十字路口右拐','转向'), ('遇到对面第二条作物行去寻一圈','绕行'),
+            ('最后从右门出去','穿过')]]
+        plan = compile_semantics({'动作序列':items}, '，'.join(i['原文'] for i in items))
+        robot = self.crop_and_door_robot()
+        for index,step in enumerate(plan):
+            if 'speed' in step:
+                robot.speed_limit = step['speed']
+            robot.exercise(step, plan[index+1]['do'] if index+1 < len(plan) else None)
+            if 'watch' in step:
+                self.assertEqual(robot.feature.kind,'branch')
+                self.assertLess(math.dist(robot.feature.point,(0.,6.21)),.7)
+                self.assertLess(robot.here[1],robot.feature.point[1]-.65)
+            if step.get('search_axis')=='front':
+                self.assertEqual(step.get('ordinal'),2)
+                self.assertAlmostEqual(robot.feature.heading,0.,delta=.2)
+        self.assertTrue(any('本行已完成' in msg for msg,_ in robot.events))
+        self.assertTrue(robot.crossed)
 
     def test_relative_rows_on_measured_aisle(self):
         for order in ('last','middle','first'):
