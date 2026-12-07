@@ -11,6 +11,19 @@ def compile_items(text, *items):
 
 
 class LanguageTests(unittest.TestCase):
+    def test_logged_spurious_dao_and_front_door_standoff(self):
+        phrases = [('以1米/秒的速度行驶','调速'),('先穿过左边第二条作物行','穿过'),
+                   ('遇到十字路口到右拐','转向'),('遇到第一条作物行进去寻一圈','进入'),
+                   ('最后停在对面门前1米','返回入口')]
+        items = [{'原文':q,'动作':v} for q,v in phrases]
+        items[-1].update(目标='门',方位='左')
+        with patch('camera_processing.online_language.ask',return_value={'动作序列':items}):
+            plan = interpret_online('unused','，'.join(q for q,_ in phrases))
+        self.assertEqual(plan[1]['ordinal'],2)
+        self.assertEqual(plan[3]['watch']['turn_side'],'right')
+        self.assertEqual(plan[-2:], [{'do':'seek','target':'door','side':'front'},
+                                    {'do':'approach','distance':1.}])
+
     def test_december_crossing_while_traversing_and_explicit_sequence(self):
         host = '先穿过左边第二条作物行'
         rule = '遇到十字路口右拐'

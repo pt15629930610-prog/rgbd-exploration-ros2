@@ -226,9 +226,10 @@ class RoadView:
             return ('全局未知格' if cells[k]<0 else '全局占据格'), (rr[k],cc[k])
         return None
 
-    def row_views(self, here, heading, gate, lane):
+    def row_views(self, here, heading, gate, lane, missing_side=None):
         """Rank reachable camera poses by sight of the two shoulders and arrival turn."""
-        shoulders = [offset(gate,lane,depth,side) for depth in (1.,2.) for side in (-.65,.65)]
+        offsets = (-.65,.65) if missing_side is None else (missing_side*.95,)
+        shoulders = [offset(gate,lane,depth,side) for depth in (1.,2.) for side in offsets]
         poses = [here,gate]+[offset(gate,lane,x,y) for x in (-.45,.45,.9) for y in (-.55,0.,.55)]
         ranked = []
         for station in poses:
@@ -239,7 +240,7 @@ class RoadView:
             if len(path)>1:
                 start,end = self.xy(path[max(0,len(path)-4)]),self.xy(path[-1])
                 entry = math.atan2(end[1]-start[1],end[0]-start[0])
-            center = offset(gate,lane,1.5)
+            center = offset(gate,lane,1.5,missing_side*.95 if missing_side else 0.)
             face = math.atan2(center[1]-station[1],center[0]-station[0])
             turn = math.atan2(math.sin(face-entry),math.cos(face-entry))
             if not self.turn_clear(station,entry,face):
@@ -429,6 +430,32 @@ class RoadView:
         cross,_ = self._sample(point,axis,hit[0]+np.array([-.10,0.,.10])[:,None],sides[None,:])
         return any(sides[hi]-sides[lo] >= .68 for lo,hi in runs((cross==0).all(axis=0)))
 
+    def gap_exit(self, point, axis, back_to_aisle):
+        """Known swept path from the far side of a post to a usable turning pose."""
+        for advance in (0., .35, .70, 1.05):
+            if advance and not self.straight_clear(point, axis, advance):
+                break
+            start = offset(point,axis,advance)
+            for lateral in (0., back_to_aisle*.5, back_to_aisle):
+                length = max(.85,2.3*abs(lateral)) if lateral else 0.
+                end = offset(start,axis,length,lateral)
+                cell = self.cell(end)
+                if not inside(self.walk,cell) or not self.walk[cell]:
+                    continue
+                if not all(self.turn_clear(end,axis,axis+sign*math.pi/2) for sign in (-1,1)):
+                    continue
+                if length:
+                    for t in np.linspace(0.,1.,2+math.ceil(length/(self.resolution*.65))):
+                        center = offset(start,axis,length*t,lateral*t*t*(3.-2.*t))
+                        heading = axis+math.atan2(6*lateral*t*(1-t),length)
+                        if not self.footprint_clear(center,heading,known=True):
+                            break
+                    else:
+                        return advance,length,lateral
+                else:
+                    return advance,0.,0.
+        return None
+
     def gap_curve(self, point, axis, flanks, tried):
         """Shift laterally in open ground, with zero curvature requested in the gap."""
         near, lanes = flanks
@@ -436,6 +463,8 @@ class RoadView:
         for side in lanes:
             end = offset(point, axis, near+.9, side)
             if any(math.dist(end, old) < .10 for old in tried):
+                continue
+            if self.gap_exit(end, axis, -side) is None:
                 continue
             for length in (near-.48, near-.30, near-.12, near):
                 if length < max(.50, 1.25*abs(side)):
@@ -504,7 +533,10 @@ class RoadView:
                         continue
                     roomy = self.walk[self.cell(end)] and self.turn_clear(end,axis,axis+math.pi/2)
                     score = 2.*roomy + d+back-.5*max(math.dist(here,entry),len(path)*self.resolution)
-                    if best is None or score>best[0]:
+                    # A blind exit can be revealed in stages if we can reverse
+                    # straight to the observed staging pose without turning.
+                    reversible = not roomy and self.straight_clear(end,axis,-d)
+                    if (roomy or reversible) and (best is None or score>best[0]):
                         best = score,entry,end,path
                     if roomy:
                         break

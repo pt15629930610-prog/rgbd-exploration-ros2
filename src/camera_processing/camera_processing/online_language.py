@@ -433,6 +433,10 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
                 if item['动作'] not in ('询问','未支持','绕行'):
                     item = dict(item, 动作='巡检', 目标='作物行')
             slots = measurements(quote)
+            if ('distance' in slots and re.fullmatch(
+                    r'(?:最后|然后|再|接着)?(?:停在|停车在|停到)(?:(?:入口)?(?:对面|正前方|前面|左边|右边|左侧|右侧|左|右|前|后)(?:的)?)?'
+                    r'(?:大门|门)(?:口)?前(?:方|面)?'+NUMBER+r'(?:厘米|公分|毫米|米|cm|mm|m)(?:处|的位置|的地方)?',quote)):
+                item = dict(item, 动作='靠近', 目标='门')
             orders = row_orders(quote)
             if (result and result[-1].get('order')
                     and re.fullmatch(r'(?:再|去|进去|进入)?巡(?:检|查|视)?(?:'+NUMBER+r'(?:圈|趟|遍|次))?', quote)):
@@ -527,7 +531,7 @@ def compile_semantics(answer, instruction, diagnostics=None, prior=()):
         trigger = original[spans[i][1]:spans[i+2][1]].strip(' ，,。；;')
         if (not re.fullmatch(r'(?:一?遇到|碰到|看见|看到|发现)(?:第'+NUMBER+
                 r'(?:个|处))?(?:十字路口|十字口|四岔口)[，,]*(?:时|后)?(?:就|便|立即|立刻)?'
-                r'(?:向|往)?[左右](?:转弯|拐弯|转|拐)', trigger)
+                r'(?:向|往|到)?[左右](?:转弯|拐弯|转|拐)', trigger)
                 or re.search(r'穿完|巡完|(?:之后|以后|结束|后)$', original[slice(*spans[i])])):
             continue
         host['watch'] = dict(target='crossroad', effect='turn', turn_side=turn['side'])

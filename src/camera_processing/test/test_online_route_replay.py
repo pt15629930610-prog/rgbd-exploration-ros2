@@ -187,6 +187,64 @@ class OnlineRouteReplayTest(unittest.TestCase):
         robot.images.append(SimpleNamespace(stamp=7.,point=(1.05,2.05)))
         self.assertEqual(set(robot.confirmed_banks((0.,0.), math.pi/2)), {1,-1})
 
+    def test_manual_handover_with_one_bank_counts_two_distinct_left_rows(self):
+        robot = OnlineReplay()
+        robot.speed_limit = .65
+        robot.course = math.pi/2
+        for y in np.arange(.3,3.46,.15):
+            robot.pose = (-6.33,y,robot.course)
+            robot.camera()
+        robot.pose = (-6.334,3.46,.332)
+        robot.now = 5.
+        # Recorded gate and first three detections at the December 4 handoff.
+        gate = Junction((-6.334,3.25),frozenset(('right','forward','back')),frozenset(('right',)))
+        robot.manual_gates = [gate]
+        robot.images = [SimpleNamespace(stamp=t,point=p) for t,p in enumerate(
+            [(-4.765,4.426),(-4.231,4.917),(-4.226,4.910)],start=1)]
+        self.assertEqual(set(robot.confirmed_banks(gate.point,0.)),{1})
+        memory = dict(counted=[],ordered=[],origin=robot.entrance[:2],fresh=True)
+        robot.run_skill = lambda step,_: robot._seek_junction(step,None,None,None,memory)
+        robot.exercise({'target':'row','ordinal':2,'side':'left','area':True})
+        self.assertEqual(len(memory['counted']),2)
+        for point,y in zip(memory['counted'],(3.11,6.21)):
+            self.assertAlmostEqual(point[1],y,delta=.50)
+
+    def test_narrow_exit_requires_a_known_way_back_to_turning_room(self):
+        from camera_processing.frontier_planner import traversable
+        robot = OnlineReplay()
+        rows,cols = np.indices(robot.grid.shape)
+        x=ORIGIN[0]+(cols+.5)*RESOLUTION
+        y=ORIGIN[1]+(rows+.5)*RESOLUTION
+        for closed in (True,False):
+            wall = (abs(y)>.42) & ((x<.65) | closed)
+            robot.grid[:] = np.where(wall,100,0)
+            robot.walk = traversable(robot.grid,RESOLUTION,clearance=.50)
+            road = RoadView(robot.grid,robot.walk,ORIGIN,RESOLUTION)
+            route = road.gap_exit((0.,0.),0.,0.)
+            if closed:
+                self.assertIsNone(route)
+            else:
+                self.assertIsNotNone(route)
+                self.assertGreater(route[0],.65)
+
+    def test_handover_completes_saved_bank_with_only_the_opposite_bank_in_view(self):
+        robot = OnlineReplay()
+        robot.course = math.pi/2
+        robot.pose = (-6.334,3.25,0.)
+        robot.now = 5.
+        gate = Junction(robot.here,frozenset(('right','forward','back')),frozenset(('right',)))
+        robot.manual_gates = [gate]
+        robot.images = [SimpleNamespace(stamp=t,point=p) for t,p in enumerate(
+            [(-4.231,4.917),(-4.226,4.910)], start=1)]
+        saved = dict(gate=gate,angle=0.,axis=robot.course,banks={-1:(-4.5,1.58)},
+                     views=[],station=robot.here,attempts=1)
+        memory = dict(counted=[],ordered=[],origin=robot.entrance[:2],fresh=True,partial_rows=[saved])
+        robot.run_skill = lambda step,_: robot._seek_junction(step,None,None,None,memory)
+        robot.exercise({'target':'row','ordinal':1,'side':'left','area':True})
+        self.assertEqual(memory['counted'],[gate.point])
+        self.assertFalse(memory['partial_rows'])
+        self.assertTrue(any('交还后双侧作物已确认' in msg for msg,_ in robot.events))
+
     def test_single_sided_outer_road_cannot_be_the_last_crop_row(self):
         robot = self.crop_and_door_robot()
         robot.pose = (0.,7.2,math.pi/2)
@@ -528,6 +586,29 @@ class OnlineRouteReplayTest(unittest.TestCase):
                 self.assertAlmostEqual(robot.feature.heading,0.,delta=.2)
         self.assertTrue(any('本行已完成' in msg for msg,_ in robot.events))
         self.assertTrue(robot.crossed)
+
+    def test_december_fourth_afternoon_plan_patrols_then_stops_at_front_door(self):
+        phrases = [('以1米/秒的速度行驶','调速'),('先穿过左边第二条作物行','穿过'),
+                   ('遇到十字路口到右拐','转向'),('遇到第一条作物行进去寻一圈','进入'),
+                   ('最后停在对面门前1米','返回入口')]
+        items = [{'原文':q,'动作':verb} for q,verb in phrases]
+        items[-1].update(目标='门',方位='左')
+        plan = compile_semantics({'动作序列':items},'，'.join(q for q,_ in phrases))
+        robot = self.crop_and_door_robot(door=(7.,0.),normal=0.)
+        # Place a post on the left approach. The planner only receives the
+        # camera fan as it moves, not this fixture's world geometry.
+        rows,cols = np.indices(robot.truth.shape)
+        x,y = ORIGIN[0]+(cols+.5)*RESOLUTION, ORIGIN[1]+(rows+.5)*RESOLUTION
+        robot.truth[(x+5.87)**2+(y-1.83)**2 <= .20**2] = 100
+        for i,step in enumerate(plan):
+            robot.exercise(step,plan[i+1]['do'] if i+1<len(plan) else None)
+            if step.get('target')=='row' and step.get('ordinal')==2:
+                self.assertAlmostEqual(robot.feature.point[1],6.21,delta=.5)
+            elif step.get('target')=='row' and step.get('ordinal')==1:
+                self.assertAlmostEqual(robot.feature.point[1],3.11,delta=.5)
+        self.assertTrue(any('柱后转向净空已复核' in s for s,_ in robot.events))
+        self.assertTrue(any('本行已完成' in s for s,_ in robot.events))
+        self.assertAlmostEqual(math.dist(robot.here,(7.,0.)),1.,delta=.12)
 
     def test_relative_rows_on_measured_aisle(self):
         for order in ('last','middle','first'):
